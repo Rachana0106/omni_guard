@@ -1,0 +1,9 @@
+{
+  "user_name": "User",
+  "avatar_path": "documentions/avatar_clean.png",
+  "watch_directory": "%USERPROFILE%\\Downloads",
+  "groq_model": "openai/gpt-oss-20b",
+  "ollama_model": "llama3.2:3b",
+  "ollama_endpoint": "http://localhost:11434/api/chat",
+  "groq_api_key": ""
+}

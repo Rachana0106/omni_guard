@@ -1,0 +1,5 @@
+{
+  "python-envs.defaultEnvManager": "ms-python.python:system",
+  "python.analysis.extraPaths": ["./omni-agent", "./backend"],
+  "python.defaultInterpreterPath": "${workspaceFolder}/backend/.venv/Scripts/python.exe"
+}
