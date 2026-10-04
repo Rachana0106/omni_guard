@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState } from "react";
 import { useNavigate } from "react-router";
 import {
   Globe2,
@@ -12,8 +12,6 @@ import {
   RefreshCw,
   Sparkles,
   Bot,
-  X,
-  Send,
   Copy,
   CheckCircle2,
   AlertOctagon,
@@ -83,9 +81,13 @@ function WebProtection() {
     setErrorMessage(null);
 
     try {
+      const token = localStorage.getItem("omniToken");
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+
       const res = await fetch("http://localhost:8000/api/telemetry/web-scan", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ url: validation.normalizedUrl || rawTarget }),
       });
 

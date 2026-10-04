@@ -15,6 +15,19 @@ import psutil
 import requests
 from typing import Dict, Any, List, Optional, Tuple
 
+def get_database_engine_name() -> str:
+    """Safely detects connected database engine/dialect without exposing credentials or URLs."""
+    try:
+        from database import engine
+        dialect = engine.dialect.name.lower()
+        if "postgres" in dialect:
+            return "PostgreSQL"
+        elif "sqlite" in dialect:
+            return "SQLite"
+        return dialect.capitalize()
+    except Exception:
+        return "Relational Database (SQLAlchemy)"
+
 # =====================================================================
 # PROJECT KNOWLEDGE REPOSITORY (GROUND TRUTH)
 # =====================================================================
@@ -31,7 +44,7 @@ PROJECT_KNOWLEDGE = {
     "backend": {
         "framework": "FastAPI (Python 3.12)",
         "server": "Uvicorn (Port 8000)",
-        "database": "SQLite (omni_guard.db) with SQLAlchemy 2.0 ORM",
+        "database": f"{get_database_engine_name()} with SQLAlchemy 2.0 ORM",
         "authentication": "PBKDF2/bcrypt/argon2, JWT tokens, Google OAuth, Starlette session middleware",
         "rbac_levels": [
             "Super Admin (Level 5) - Full platform control & process termination",
@@ -433,7 +446,7 @@ class OmniCopilotEngine:
             "1. Give direct, technical, and actionable responses. Never use filler like 'As an AI assistant...'.",
             "2. When asked about a result or error, ALWAYS analyze the specific data provided above. Never invent facts.",
             "3. If debugging, follow: Problem -> Likely Cause -> Relevant File -> Recommended Fix.",
-            "4. If answering about project architecture, reference OMNI-GUARD's actual stack (FastAPI, React 19, SQLite, Groq/Ollama).",
+            f"4. If answering about project architecture, reference OMNI-GUARD's actual stack (FastAPI, React 19, {get_database_engine_name()}, Groq/Ollama).",
             "5. STRICT SECURITY BOUNDARY: Never request the user's password. Never expose credentials, secrets, or internal network endpoints. Never attempt to execute unrestricted firewall or proxy shell commands, or bypass administrator policies. State-changing actions strictly require user password reauthentication through the verified backend API."
         ])
 
@@ -550,13 +563,13 @@ class OmniCopilotEngine:
                 return (
                     "**OMNI-GUARD Backend Architecture**:\n\n"
                     "• Core Engine: FastAPI (Python 3.12) running under Uvicorn on Port 8000.\n"
-                    "• Database: SQLite (`omni_guard.db`) with SQLAlchemy ORM models (`User`, `VoiceConversation`, `SpamReport`, `ConsentRecord`).\n"
+                    f"• Database: {get_database_engine_name()} with SQLAlchemy ORM models (`User`, `SecurityScan`, `UserSetting`, `VoiceConversation`, `AuditLog`).\n"
                     "• Real-Time Streams: WebSockets for live voice interception (`/ws/voice/live-transcribe`)."
                 )
             return (
                 "**OMNI-GUARD Unified System Architecture**:\n\n"
                 "• **Frontend**: React 19 + Vite with single-state CopilotContext.\n"
-                "• **Backend**: FastAPI + SQLAlchemy SQLite with psutil host telemetry.\n"
+                f"• **Backend**: FastAPI + SQLAlchemy ({get_database_engine_name()}) with psutil host telemetry.\n"
                 "• **Defense Vectors**: Web Protection, File Dissection, Voice Vishing Sentinel, and Endpoint Integrity."
             )
 

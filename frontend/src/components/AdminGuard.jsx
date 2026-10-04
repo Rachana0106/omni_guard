@@ -92,6 +92,12 @@ export default function AdminGuard({ children }) {
       };
       sessionStorage.setItem("omniAdminSession", JSON.stringify(sessionData));
       
+      const adminToken = data.access_token || sessionData.session_token || sessionData.token;
+      if (adminToken) {
+        sessionStorage.setItem("omniAdminToken", adminToken);
+        localStorage.setItem("omniToken", adminToken);
+      }
+      
       // Also ensure omniUser is elevated in localStorage
       const rawUser = localStorage.getItem("omniUser");
       const baseUser = rawUser ? JSON.parse(rawUser) : {};

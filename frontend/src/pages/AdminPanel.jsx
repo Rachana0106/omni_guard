@@ -200,18 +200,53 @@ function AdminPanel() {
     setTimeout(() => setToastMessage(null), 4000);
   };
 
+  // Inspected User for Modal 4 (Operator Detail & Telemetry)
+  const [inspectedUser, setInspectedUser] = useState(null);
+  const [isInspectingLoading, setIsInspectingLoading] = useState(false);
+
+  // Secure Header Generator with Admin Token & Identity
+  const getAdminHeaders = (extra = {}) => {
+    const token = sessionStorage.getItem("omniAdminToken") || localStorage.getItem("omniToken") || "";
+    const headers = { ...extra };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const adminEmail = `${(adminSession?.name || "admin").toLowerCase()}@omni-guard.local`;
+    headers["X-Actor-Email"] = adminEmail;
+    return headers;
+  };
+
+  const handleInspectUser = async (userId) => {
+    setIsInspectingLoading(true);
+    try {
+      const res = await fetch(`http://localhost:8000/api/admin/users/${userId}`, {
+        headers: getAdminHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setInspectedUser(data);
+      } else {
+        showToast("Failed to load operator telemetry details.");
+      }
+    } catch {
+      showToast("Error retrieving operator details.");
+    } finally {
+      setIsInspectingLoading(false);
+    }
+  };
+
   // Load All Admin Data
   const fetchAdminData = async () => {
     try {
       const [usersRes, enginesRes, auditRes, procRes, firewallRes, policyRes, protRes, proxyRes] = await Promise.all([
-        fetch("http://localhost:8000/api/admin/users"),
-        fetch("http://localhost:8000/api/admin/engines"),
-        fetch("http://localhost:8000/api/admin/governance-audit"),
-        fetch("http://localhost:8000/api/admin/processes"),
-        fetch("http://localhost:8000/api/admin/firewall"),
-        fetch("http://localhost:8000/api/admin/security-controls/policy"),
-        fetch("http://localhost:8000/api/protection/status"),
-        fetch("http://localhost:8000/api/proxy/status"),
+        fetch("http://localhost:8000/api/admin/users", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/admin/engines", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/admin/governance-audit", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/admin/processes", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/admin/firewall", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/admin/security-controls/policy", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/protection/status", { headers: getAdminHeaders() }),
+        fetch("http://localhost:8000/api/proxy/status", { headers: getAdminHeaders() }),
       ]);
 
       if (usersRes.ok) {
@@ -259,7 +294,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/security-controls/policy", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           ...updates,
           actor_email: adminSession.name || "Super Admin",
@@ -301,7 +336,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/engine/toggle", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ engine_name: engKey, enabled: nextState }),
       });
       if (res.ok) {
@@ -319,7 +354,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/lockdown", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           enabled: nextLockdown,
           reason: nextLockdown ? "Super Admin initiated emergency isolation" : "Super Admin restored normal operations",
@@ -345,7 +380,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/sentinel/action", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ action }),
       });
       const data = await res.json();
@@ -365,7 +400,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/process/kill", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ pid }),
       });
       const data = await res.json();
@@ -383,7 +418,10 @@ function AdminPanel() {
   // Purge System Cache
   const handlePurgeCache = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/system/purge-cache", { method: "POST" });
+      const res = await fetch("http://localhost:8000/api/admin/system/purge-cache", {
+        method: "POST",
+        headers: getAdminHeaders(),
+      });
       if (res.ok) showToast("System telemetry buffers purged.");
     } catch {
       showToast("Error purging cache.");
@@ -394,7 +432,10 @@ function AdminPanel() {
   const handlePurgeVault = async () => {
     if (!window.confirm("Permanently delete all quarantined malware artifacts?")) return;
     try {
-      const res = await fetch("http://localhost:8000/api/admin/system/quarantine-purge", { method: "POST" });
+      const res = await fetch("http://localhost:8000/api/admin/system/quarantine-purge", {
+        method: "POST",
+        headers: getAdminHeaders(),
+      });
       const data = await res.json();
       if (res.ok) showToast(data.message);
     } catch {
@@ -413,7 +454,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/user/create", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(newUserData),
       });
       const data = await res.json();
@@ -441,7 +482,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/user/reset-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           user_id: selectedUserForPasswordReset.id,
           new_password: directNewPassword,
@@ -465,7 +506,10 @@ function AdminPanel() {
     if (!window.confirm(`Permanently delete operator ${user.name} (${user.email})?`)) return;
 
     try {
-      const res = await fetch(`http://localhost:8000/api/admin/user/${user.id}`, { method: "DELETE" });
+      const res = await fetch(`http://localhost:8000/api/admin/user/${user.id}`, {
+        method: "DELETE",
+        headers: getAdminHeaders(),
+      });
       const data = await res.json();
       if (res.ok) {
         showToast(`Operator #${user.id} deleted.`);
@@ -484,7 +528,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/user/role", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           user_id: selectedUserForRole.id,
           new_role: modalRoleSelection,
@@ -508,7 +552,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/user/status", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           user_id: user.id,
           status: nextStatus,
@@ -533,7 +577,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/firewall/ip", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           ip: newBlockIp.trim(),
           action: "block",
@@ -556,7 +600,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/firewall/ip", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ ip, action: "unblock" }),
       });
       if (res.ok) {
@@ -573,7 +617,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/ai/config", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(aiConfig),
       });
       if (res.ok) showToast("AI Brain configuration deployed.");
@@ -601,7 +645,7 @@ function AdminPanel() {
     try {
       const res = await fetch("http://localhost:8000/api/admin/change-master-password", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           current_password: currentMasterPwd,
           new_password: newMasterPwd,
@@ -1282,6 +1326,16 @@ function AdminPanel() {
                         </td>
                         <td>
                           <div className="iam-action-btn-group">
+                            <button
+                              type="button"
+                              className="btn-edit-role"
+                              style={{ background: "rgba(168, 85, 247, 0.12)", borderColor: "rgba(168, 85, 247, 0.35)", color: "#c084fc" }}
+                              onClick={() => handleInspectUser(u.id)}
+                              title="Inspect operator detail and telemetry"
+                            >
+                              Inspect
+                            </button>
+
                             <button
                               type="button"
                               className="btn-edit-role"
@@ -2071,6 +2125,96 @@ function AdminPanel() {
               </button>
               <button type="button" onClick={handleSaveRole} style={{ background: "linear-gradient(135deg, #f59e0b, #d97706)", color: "#000", fontWeight: "700", border: "none", padding: "8px 18px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
                 Update Clearance
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          MODAL 4: OPERATOR DETAIL & TELEMETRY OVERVIEW (SECTION 8.3)
+      ========================================================= */}
+      {inspectedUser && (
+        <div className="modal-backdrop" onClick={() => setInspectedUser(null)}>
+          <div className="role-modal-card" style={{ maxWidth: "650px", width: "95%" }} onClick={(e) => e.stopPropagation()}>
+            <div className="role-modal-header">
+              <h3><Eye size={18} color="#c084fc" /><span>Operator Detail & Security Telemetry</span></h3>
+              <button type="button" className="modal-close-btn" onClick={() => setInspectedUser(null)}><X size={18} /></button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: "14px", padding: "12px", background: "rgba(255,255,255,0.03)", borderRadius: "8px", marginBottom: "16px", border: "1px solid rgba(255,255,255,0.07)" }}>
+              <div style={{ width: "42px", height: "42px", borderRadius: "50%", background: "linear-gradient(135deg, #a855f7, #6366f1)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: "700", color: "#fff", fontSize: "16px" }}>
+                {inspectedUser.name ? inspectedUser.name[0].toUpperCase() : "O"}
+              </div>
+              <div style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <h4 style={{ margin: 0, fontSize: "15px", color: "#fff" }}>{inspectedUser.name}</h4>
+                  <span style={{ fontSize: "10px", padding: "2px 6px", borderRadius: "4px", background: inspectedUser.account_status === "Active" ? "rgba(16,185,129,0.2)" : "rgba(239,68,68,0.2)", color: inspectedUser.account_status === "Active" ? "#10b981" : "#ef4444", fontWeight: "700" }}>
+                    {inspectedUser.account_status}
+                  </span>
+                </div>
+                <p style={{ margin: "2px 0 0", fontSize: "12px", color: "#94a3b8" }}>{inspectedUser.email} • ID #{inspectedUser.id}</p>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "12px", marginBottom: "18px", fontSize: "12px" }}>
+              <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Assigned Role / Clearance</span>
+                <span style={{ color: "#f59e0b", fontWeight: "600" }}>{inspectedUser.role}</span>
+              </div>
+              <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Organization / Squadron</span>
+                <span style={{ color: "#e2e8f0" }}>{inspectedUser.organization || "OMNI Defense"}</span>
+              </div>
+              <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Enrolled Timestamp</span>
+                <span style={{ color: "#e2e8f0" }}>{inspectedUser.created_at ? new Date(inspectedUser.created_at).toLocaleString() : "Initial deployment"}</span>
+              </div>
+              <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Last Authenticated Session</span>
+                <span style={{ color: "#e2e8f0" }}>{inspectedUser.last_login_at ? new Date(inspectedUser.last_login_at).toLocaleString() : "Never"}</span>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: "16px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+                <h5 style={{ margin: 0, fontSize: "12.5px", color: "#e2e8f0", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                  Isolated Threat Scans ({inspectedUser.total_scans || 0})
+                </h5>
+                <span style={{ fontSize: "11px", color: "#64748b" }}>User-Owned Records Only</span>
+              </div>
+
+              {(!inspectedUser.recent_scans || inspectedUser.recent_scans.length === 0) ? (
+                <div style={{ padding: "16px", textAlign: "center", background: "rgba(0,0,0,0.2)", borderRadius: "6px", border: "1px dashed rgba(255,255,255,0.1)", color: "#64748b", fontSize: "12px" }}>
+                  No security scans performed yet by this operator.
+                </div>
+              ) : (
+                <div style={{ maxHeight: "160px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" }}>
+                  {inspectedUser.recent_scans.map((scan) => (
+                    <div key={scan.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", background: "rgba(255,255,255,0.02)", borderRadius: "4px", fontSize: "11.5px", borderLeft: `3px solid ${scan.risk_score >= 70 ? "#ef4444" : scan.risk_score >= 30 ? "#f59e0b" : "#10b981"}` }}>
+                      <div>
+                        <span style={{ color: "#e2e8f0", fontWeight: "600", marginRight: "6px" }}>[{scan.type.toUpperCase()}]</span>
+                        <span style={{ color: "#94a3b8" }}>{scan.target?.substring(0, 32)}{scan.target?.length > 32 ? "..." : ""}</span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <span style={{ color: scan.risk_score >= 70 ? "#ef4444" : scan.risk_score >= 30 ? "#f59e0b" : "#10b981", fontWeight: "700" }}>
+                          Score: {scan.risk_score}
+                        </span>
+                        <span style={{ color: "#64748b", fontSize: "10px" }}>{new Date(scan.created_at).toLocaleDateString()}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                onClick={() => setInspectedUser(null)}
+                style={{ background: "rgba(255,255,255,0.1)", border: "none", color: "#fff", padding: "8px 18px", borderRadius: "6px", fontSize: "12px", cursor: "pointer", fontWeight: "600" }}
+              >
+                Close Profile
               </button>
             </div>
           </div>

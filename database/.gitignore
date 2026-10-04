@@ -1,0 +1,27 @@
+# Ignore local environment files and credentials
+*.env
+!.env.example
+!database_settings.example.env
+
+# Ignore PostgreSQL dumps and binary backups
+backups/*.sql
+backups/*.dump
+backups/*.tar
+backups/*.bak
+*.sql
+*.dump
+
+# Ignore Python runtime cache and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+venv/
+
+# Ignore SQLite databases and temporary test artifacts
+*.db
+*.sqlite
+*.sqlite3
+temp/
+scratch/

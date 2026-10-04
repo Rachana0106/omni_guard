@@ -181,6 +181,14 @@ function Profile() {
     },
   ]);
 
+  // Secure Auth Header Generator
+  const getAuthHeaders = (extra = {}) => {
+    const token = localStorage.getItem("omniToken") || sessionStorage.getItem("omniAdminToken") || "";
+    const headers = { ...extra };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+  };
+
   // Load Real Profile from Backend on Mount
   useEffect(() => {
     const fetchProfile = async () => {
@@ -190,6 +198,7 @@ function Profile() {
           `http://localhost:8000/api/profile?email=${encodeURIComponent(
             storedUser.email,
           )}`,
+          { headers: getAuthHeaders() }
         );
         if (res.ok) {
           const data = await res.json();
@@ -252,7 +261,7 @@ function Profile() {
 
       const res = await fetch("http://localhost:8000/api/profile/update", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
       });
 
@@ -327,7 +336,7 @@ function Profile() {
     try {
       await fetch("http://localhost:8000/api/profile/update", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           email: profile.email,
           avatar_url: newAvatarUrl,
@@ -443,7 +452,7 @@ function Profile() {
         "http://localhost:8000/api/profile/change-password",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             email: profile.email,
             current_password: passwordForm.currentPassword || "",
@@ -503,7 +512,7 @@ function Profile() {
     try {
       await fetch("http://localhost:8000/api/profile/update", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           email: profile.email,
           two_factor_enabled: updatedState,
@@ -528,7 +537,7 @@ function Profile() {
         "http://localhost:8000/api/profile/regenerate-token",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ email: profile.email }),
         },
       );

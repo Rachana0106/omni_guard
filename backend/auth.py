@@ -1,0 +1,218 @@
+import os
+from typing import Optional, Dict, Any, List
+from fastapi import Depends, HTTPException, status, Request
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import User, AuditLog
+from security import decode_access_token
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
+
+ROLE_PERMISSIONS: Dict[str, List[str]] = {
+    "Super Admin": [
+        "engine_control",
+        "user_management",
+        "policy_override",
+        "emergency_lockdown",
+        "audit_export",
+        "read_telemetry",
+        "execute_scans"
+    ],
+    "admin": [
+        "engine_control",
+        "user_management",
+        "policy_override",
+        "emergency_lockdown",
+        "audit_export",
+        "read_telemetry",
+        "execute_scans"
+    ],
+    "Incident Responder": [
+        "emergency_lockdown",
+        "quarantine_override",
+        "read_telemetry",
+        "execute_scans"
+    ],
+    "Security Analyst": [
+        "read_telemetry",
+        "execute_scans",
+        "inspect_quarantine"
+    ],
+    "Compliance Auditor": [
+        "audit_export",
+        "read_telemetry",
+        "compliance_inspection"
+    ],
+    "user": [
+        "read_telemetry",
+        "execute_scans",
+        "inspect_quarantine"
+    ]
+}
+
+
+def get_user_role_metadata(user: User) -> tuple:
+    """Returns (canonical_role, is_admin, permissions_list) for a user."""
+    role_raw = (user.role or "").strip()
+    role_title = (user.role_title or "").strip()
+    email_clean = (user.email or "").strip().lower()
+
+    # Check admin privilege
+    is_admin = (
+        role_raw in ("admin", "Super Admin") or
+        user.id == 1 or
+        "admin" in role_raw.lower() or
+        "admin" in role_title.lower() or
+        "ciso" in role_title.lower()
+    )
+
+    canonical_role = "Super Admin" if is_admin else (role_title if role_title in ROLE_PERMISSIONS else role_raw)
+    if not canonical_role or canonical_role not in ROLE_PERMISSIONS:
+        canonical_role = "Security Analyst" if not is_admin else "Super Admin"
+
+    perms = ROLE_PERMISSIONS.get(canonical_role, ROLE_PERMISSIONS.get("Security Analyst", []))
+    return canonical_role, is_admin, perms
+
+
+def extract_token_from_request(request: Request, bearer_token: Optional[str] = None) -> Optional[str]:
+    """Extracts bearer token from header, authorization header, or query param."""
+    if bearer_token:
+        return bearer_token
+
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        return auth_header[7:].strip()
+
+    x_token = request.headers.get("X-Auth-Token")
+    if x_token:
+        return x_token.strip()
+
+    query_token = request.query_params.get("token")
+    if query_token:
+        return query_token.strip()
+
+    return None
+
+
+def get_current_user(
+    request: Request,
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+) -> User:
+    token = extract_token_from_request(request, bearer_token)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token is missing. Please log in to continue.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    payload = decode_access_token(token)
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token is expired or invalid. Please re-authenticate.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Malformed token identity claim.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = db.query(User).filter(User.id == int(user_id)).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user account no longer exists.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if (user.account_status or "").lower() == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your operator account has been suspended by an administrator.",
+        )
+    if (user.account_status or "").lower() == "deactivated":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your operator account has been deactivated.",
+        )
+
+    return user
+
+
+def get_optional_current_user(
+    request: Request,
+    bearer_token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+) -> Optional[User]:
+    token = extract_token_from_request(request, bearer_token)
+    if not token:
+        return None
+
+    payload = decode_access_token(token)
+    if not payload:
+        return None
+
+    user_id = payload.get("sub")
+    if not user_id:
+        return None
+
+    try:
+        user = db.query(User).filter(User.id == int(user_id)).first()
+        if user and (user.account_status or "").lower() == "active":
+            return user
+    except Exception:
+        pass
+    return None
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    _, is_admin, _ = get_user_role_metadata(current_user)
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrative clearance level 5 required to access this resource.",
+        )
+    return current_user
+
+
+def log_audit_event(
+    db: Session,
+    action: str,
+    actor_email: str,
+    actor_user_id: Optional[int] = None,
+    target_type: Optional[str] = None,
+    target_id: Optional[str] = None,
+    severity: str = "INFO",
+    details: Optional[str] = None,
+    ip_address: str = "127.0.0.1",
+    user_agent: Optional[str] = None
+) -> AuditLog:
+    """Inserts a verified security audit event into the database audit_logs table."""
+    try:
+        log_entry = AuditLog(
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            action=action,
+            target_type=target_type,
+            target_id=str(target_id) if target_id is not None else None,
+            severity=severity,
+            details=details,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        db.add(log_entry)
+        db.commit()
+        db.refresh(log_entry)
+        return log_entry
+    except Exception as e:
+        print(f"[AUDIT LOG WARNING] Failed to record audit log: {e}")
+        db.rollback()
+        return None

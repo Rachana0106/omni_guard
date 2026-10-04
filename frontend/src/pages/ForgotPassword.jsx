@@ -299,7 +299,7 @@ export default function ForgotPassword() {
                     <input
                       id="recovery-email"
                       type="email"
-                      placeholder="e.g. operator@domain.com"
+                      placeholder={email ? "" : "e.g. operator@domain.com"}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       required
@@ -422,7 +422,7 @@ export default function ForgotPassword() {
                       id="security-token"
                       type="text"
                       className="token-input"
-                      placeholder="e.g. 849201 or OG-98214-SEC"
+                      placeholder={token ? "" : "e.g. 849201 or OG-98214-SEC"}
                       value={token}
                       onChange={(e) => setToken(e.target.value.toUpperCase())}
                       required
@@ -477,10 +477,11 @@ export default function ForgotPassword() {
                 <div className="form-group">
                   <label htmlFor="new-passphrase">New Master Passphrase *</label>
                   <div className="password-input-box">
+                    <Lock size={16} className="field-icon" />
                     <input
                       id="new-passphrase"
                       type={showPassword ? "text" : "password"}
-                      placeholder="8+ characters with uppercase, number & symbol"
+                      placeholder={newPassword ? "" : "8+ characters with uppercase, number & symbol"}
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       required
@@ -537,10 +538,11 @@ export default function ForgotPassword() {
                 <div className="form-group">
                   <label htmlFor="confirm-passphrase">Confirm New Passphrase *</label>
                   <div className="password-input-box">
+                    <Lock size={16} className="field-icon" />
                     <input
                       id="confirm-passphrase"
                       type={showConfirmPassword ? "text" : "password"}
-                      placeholder="Re-enter matching passphrase"
+                      placeholder={confirmPassword ? "" : "Re-enter matching passphrase"}
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       required

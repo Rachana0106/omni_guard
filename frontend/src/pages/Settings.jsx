@@ -75,12 +75,20 @@ function Settings() {
     errors: [],
   });
 
+  // Secure Auth Header Generator
+  const getAuthHeaders = (extra = {}) => {
+    const token = localStorage.getItem("omniToken") || sessionStorage.getItem("omniAdminToken") || "";
+    const headers = { ...extra };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+  };
+
   // Load Settings from Backend on Mount
   useEffect(() => {
     let ignore = false;
     async function loadSettings() {
       try {
-        const res = await fetch("http://localhost:8000/api/settings");
+        const res = await fetch("http://localhost:8000/api/settings", { headers: getAuthHeaders() });
         if (res.ok) {
           const data = await res.json();
           if (!ignore) {
@@ -127,7 +135,7 @@ function Settings() {
     try {
       const res = await fetch("http://localhost:8000/api/settings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(updatedSettings),
       });
       if (res.ok) {

@@ -115,7 +115,9 @@ function Dashboard() {
 
     const fetchDashboardData = async () => {
       try {
-        const res = await fetch("http://localhost:8000/api/dashboard/summary");
+        const token = localStorage.getItem("omniToken");
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch("http://localhost:8000/api/dashboard/summary", { headers });
         if (res.ok && isMounted) {
           const data = await res.json();
           setDashboardData(data);

@@ -56,8 +56,11 @@ function FileProtection() {
     formData.append("file", file);
 
     try {
+      const token = localStorage.getItem("omniToken");
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
       const res = await fetch("http://localhost:8000/api/telemetry/scan-file", {
         method: "POST",
+        headers,
         body: formData,
       });
 

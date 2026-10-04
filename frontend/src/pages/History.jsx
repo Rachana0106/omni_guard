@@ -54,7 +54,9 @@ function History() {
 
     async function loadLogs() {
       try {
-        const res = await fetch("http://localhost:8000/api/history");
+        const token = localStorage.getItem("omniToken");
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch("http://localhost:8000/api/history", { headers });
         if (res.ok) {
           const data = await res.json();
           if (!ignore) {
