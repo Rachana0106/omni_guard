@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router";
 import {
   ArrowLeft,
@@ -10,10 +10,7 @@ import {
   AlertTriangle,
   RefreshCw,
   Terminal,
-  Sparkles,
-  Bot,
   X,
-  Send,
   CheckCircle,
   XCircle,
   Search,
@@ -27,6 +24,7 @@ import {
 } from "lucide-react";
 import "./EndpointMonitor.css";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import { API_BASE } from "../services/api";
 
 function EndpointMonitor() {
   const navigate = useNavigate();
@@ -51,7 +49,7 @@ function EndpointMonitor() {
   const [sortDirection, setSortDirection] = useState("asc");
 
   // Central OMNI Copilot Integration
-  const { openCopilot } = useCopilot();
+  useCopilot();
 
   usePageCopilotContext({
     page: "Endpoint Monitor",
@@ -76,7 +74,7 @@ function EndpointMonitor() {
     const pullTelemetry = async () => {
       try {
         const response = await fetch(
-          "http://localhost:8000/api/telemetry/endpoint",
+          `${API_BASE}/api/telemetry/endpoint`,
         );
         if (response.ok && isMounted) {
           const data = await response.json();
@@ -111,7 +109,7 @@ function EndpointMonitor() {
     setIsScanning(true);
     try {
       const response = await fetch(
-        "http://localhost:8000/api/telemetry/endpoint",
+        `${API_BASE}/api/telemetry/endpoint`,
       );
       if (response.ok) {
         const data = await response.json();
@@ -135,7 +133,7 @@ function EndpointMonitor() {
   const handleProcessTerminate = async (pid, procName) => {
     try {
       const res = await fetch(
-        "http://localhost:8000/api/telemetry/process/action",
+        `${API_BASE}/api/telemetry/process/action`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -226,13 +224,13 @@ function EndpointMonitor() {
 
   // Reset to page 1 when query, filter, or page size changes
   useEffect(() => {
-    setCurrentPage(1);
+    Promise.resolve().then(() => setCurrentPage(1));
   }, [searchQuery, statusFilter, pageSize]);
 
   // Adjust if currentPage exceeds totalPages
   useEffect(() => {
     if (currentPage > totalPages) {
-      setCurrentPage(totalPages);
+      Promise.resolve().then(() => setCurrentPage(totalPages));
     }
   }, [currentPage, totalPages]);
 
@@ -621,7 +619,7 @@ function EndpointMonitor() {
                             style={{
                               background: "transparent",
                               border: "1px solid rgba(255,255,255,0.08)",
-                              color: "#64748b",
+                              color: "var(--text-secondary)",
                               padding: "4px 8px",
                               borderRadius: "4px",
                               fontSize: "11px",
@@ -645,14 +643,14 @@ function EndpointMonitor() {
                       style={{
                         textAlign: "center",
                         padding: "36px 20px",
-                        color: "#94a3b8",
+                        color: "var(--text-secondary)",
                       }}
                     >
                       {processes.length === 0 ? (
                         "Querying local Windows processes via psutil..."
                       ) : (
                         <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: "8px" }}>
-                          <Search size={22} style={{ color: "#64748b" }} />
+                          <Search size={22} style={{ color: "var(--text-secondary)" }} />
                           <span>No processes match the query &ldquo;{searchQuery}&rdquo; or filter.</span>
                           {(searchQuery || statusFilter !== "all") && (
                             <button

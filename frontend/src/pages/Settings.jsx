@@ -13,13 +13,16 @@ import {
   Trash2,
   Sparkles,
   ShieldCheck,
-  ShieldAlert,
-  Server,
   AlertTriangle,
+  Sun,
+  Moon,
+  Monitor,
 } from "lucide-react";
 import "./Settings.css";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import { useTheme } from "../context/ThemeContext";
 import { SystemProtectionCard, NetworkProxyCard } from "../components/SecurityControlCards";
+import { API_BASE } from "../services/api";
 
 function Settings() {
   const navigate = useNavigate();
@@ -27,8 +30,9 @@ function Settings() {
   const [securityAudits, setSecurityAudits] = useState([]);
 
 
-  // Central OMNI Copilot Integration
+  // Central OMNI Copilot & Theme Integration
   const { openCopilot } = useCopilot();
+  const { themeMode, resolvedTheme, setThemeMode } = useTheme();
 
   // Live Settings State
   const [settings, setSettings] = useState({
@@ -88,7 +92,7 @@ function Settings() {
     let ignore = false;
     async function loadSettings() {
       try {
-        const res = await fetch("http://localhost:8000/api/settings", { headers: getAuthHeaders() });
+        const res = await fetch(`${API_BASE}/api/settings`, { headers: getAuthHeaders() });
         if (res.ok) {
           const data = await res.json();
           if (!ignore) {
@@ -102,7 +106,7 @@ function Settings() {
 
     async function loadAudits() {
       try {
-        const res = await fetch("http://localhost:8000/api/security-controls/audit?limit=25");
+        const res = await fetch(`${API_BASE}/api/security-controls/audit?limit=25`);
         if (res.ok) {
           const data = await res.json();
           if (!ignore) {
@@ -133,7 +137,7 @@ function Settings() {
   const handleSaveSettings = async (updatedSettings = settings) => {
     setIsSaving(true);
     try {
-      const res = await fetch("http://localhost:8000/api/settings", {
+      const res = await fetch(`${API_BASE}/api/settings`, {
         method: "POST",
         headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(updatedSettings),
@@ -205,7 +209,7 @@ function Settings() {
           </button>
           <div style={{ flex: 1, marginLeft: "14px" }}>
             <h2>OMNI-GUARD Platform Configuration</h2>
-            <p style={{ margin: 0, fontSize: "12px", color: "#94a3b8" }}>
+            <p style={{ margin: 0, fontSize: "12px", color: "var(--text-secondary)" }}>
               Hardware thresholds, automated quarantine daemons, model routing,
               and SOC policies.
             </p>
@@ -573,8 +577,8 @@ function Settings() {
                     placeholder="e.g. C:\Users\Downloads"
                     style={{
                       width: "100%",
-                      background: "#090b0e",
-                      border: "1px solid rgba(255,255,255,0.12)",
+                      background: "var(--bg-surface-deep)",
+                      border: "1px solid var(--border-subtle)",
                       padding: "10px 12px",
                       borderRadius: "6px",
                       color: "#fff",
@@ -808,35 +812,63 @@ function Settings() {
                 <div className="card-header">
                   <Palette size={20} className="text-red" />
                   <div>
-                    <h3>Visual Aesthetics & Theme</h3>
-                    <p>Select interface styling for OMNI-GUARD.</p>
+                    <h3>Appearance & Theme</h3>
+                    <p>
+                      Choose how OMNI-GUARD looks across every dashboard, scanner, and report.
+                      Active theme: <strong>{resolvedTheme === "light" ? "Light Mode" : "Dark Mode"}</strong>
+                      {themeMode === "system" ? " (System Default → Dark Mode)" : ""}.
+                    </p>
                   </div>
                 </div>
 
-                <div className="option-row">
-                  <div>
-                    <strong>Defensive Cyberpunk Dark (Default)</strong>
-                    <p>High-contrast red accents over dark steel plates.</p>
-                  </div>
-                  <input
-                    type="radio"
-                    name="theme"
-                    checked={settings.theme === "cyberpunk"}
-                    onChange={() => updateField("theme", "cyberpunk")}
-                  />
-                </div>
-
-                <div className="option-row">
-                  <div>
-                    <strong>Midnight Steel & Cyan</strong>
-                    <p>Deep charcoal tones with cyan terminal indicators.</p>
-                  </div>
-                  <input
-                    type="radio"
-                    name="theme"
-                    checked={settings.theme === "slate"}
-                    onChange={() => updateField("theme", "slate")}
-                  />
+                <div className="theme-options-grid">
+                  {[
+                    {
+                      id: "light",
+                      label: "Light",
+                      desc: "Clean white surfaces, subtle slate borders, and high-readability contrast.",
+                      Icon: Sun,
+                    },
+                    {
+                      id: "dark",
+                      label: "Dark",
+                      desc: "Defensive dark steel workspace with high-contrast security accents.",
+                      Icon: Moon,
+                    },
+                    {
+                      id: "system",
+                      label: "System Default",
+                      desc: "Uses OMNI-GUARD's default Dark Mode appearance across all screens.",
+                      Icon: Monitor,
+                    },
+                  ].map(({ id, label, desc, Icon }) => {
+                    const selected = themeMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`theme-option-card ${selected ? "selected" : ""}`}
+                        onClick={() => {
+                          setThemeMode(id, { syncBackend: false });
+                          updateField("theme", id);
+                        }}
+                        aria-pressed={selected}
+                      >
+                        <div className="theme-option-top">
+                          <span className="theme-option-icon">
+                            <Icon size={18} />
+                          </span>
+                          <span className="theme-option-title">{label}</span>
+                          {selected && (
+                            <span className="theme-option-badge">
+                              <Check size={12} /> Active
+                            </span>
+                          )}
+                        </div>
+                        <p className="theme-option-desc">{desc}</p>
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             )}

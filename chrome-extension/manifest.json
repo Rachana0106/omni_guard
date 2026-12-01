@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "OMNI-GUARD Browser Security Shield",
+  "version": "1.0.0",
+  "description": "Real-time phishing, malicious URL, and download protection integrated with your OMNI-GUARD Threat Center.",
+  "permissions": [
+    "downloads",
+    "webNavigation",
+    "notifications",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://localhost:8000/*",
+    "http://127.0.0.1:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "OMNI-GUARD Security Shield"
+  }
+}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
 import {
   Globe2,
@@ -16,8 +16,11 @@ import {
   CheckCircle2,
   AlertOctagon,
   ShieldX,
+  FileText,
 } from "lucide-react";
 import { validateTargetUrl } from "../utils/urlValidator";
+import { API_BASE, omniFetch } from "../services/api";
+import Pagination from "../components/Pagination";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
 import "./WebProtection.css";
 
@@ -27,7 +30,43 @@ function WebProtection() {
   const [validationState, setValidationState] = useState(null);
   const [isScanning, setIsScanning] = useState(false);
   const [scanResult, setScanResult] = useState(null);
+  const [recentReports, setRecentReports] = useState([]);
+  const [reportPage, setReportPage] = useState(1);
+  const [reportPageSize, setReportPageSize] = useState(10);
+  const [reportTotal, setReportTotal] = useState(0);
+  const [reportTotalPages, setReportTotalPages] = useState(1);
+  const [reportSearch, setReportSearch] = useState("");
   const [errorMessage, setErrorMessage] = useState(null);
+
+  const loadRecentReports = async (
+    targetPage = reportPage,
+    targetSize = reportPageSize,
+    targetSearch = reportSearch,
+  ) => {
+    try {
+      const params = new URLSearchParams({
+        scan_type: "url",
+        page: String(targetPage),
+        page_size: String(targetSize),
+      });
+      if (targetSearch.trim()) {
+        params.set("search", targetSearch.trim());
+      }
+      const res = await omniFetch(`/api/reports/scans?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        setRecentReports(data.reports || []);
+        setReportTotal(data.total ?? (data.reports || []).length);
+        setReportTotalPages(data.total_pages || 1);
+      }
+    } catch {
+      // silent fallback
+    }
+  };
+
+  useEffect(() => {
+    Promise.resolve().then(() => loadRecentReports(reportPage, reportPageSize, reportSearch));
+  }, [reportPage, reportPageSize, reportSearch]);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
   // Central OMNI Copilot Integration
@@ -85,7 +124,7 @@ function WebProtection() {
       const headers = { "Content-Type": "application/json" };
       if (token) headers["Authorization"] = `Bearer ${token}`;
 
-      const res = await fetch("http://localhost:8000/api/telemetry/web-scan", {
+      const res = await fetch(`${API_BASE}/api/telemetry/web-scan`, {
         method: "POST",
         headers,
         body: JSON.stringify({ url: validation.normalizedUrl || rawTarget }),
@@ -94,6 +133,7 @@ function WebProtection() {
       if (res.ok) {
         const data = await res.json();
         setScanResult({
+          scan_id: data.scan_id,
           targetUrl: data.url,
           domain: data.domain,
           riskScore: data.riskScore,
@@ -109,6 +149,7 @@ function WebProtection() {
           recommendedActions: data.recommendedActions || [],
           aiEngine: data.aiEngine || "OMNI-Groq LLM",
         });
+        loadRecentReports();
       } else {
         const errData = await res.json();
         throw new Error(
@@ -293,16 +334,31 @@ function WebProtection() {
             <div className="web-telemetry-card">
               <div className="verdict-banner">
                 <div
-                  className={`verdict-score-box ${scanResult.riskScore >= 70 ? "risk-high" : scanResult.riskScore >= 40 ? "risk-med" : "risk-low"}`}
+                  className={`verdict-score-box ${scanResult.riskScore >= 60 ? "risk-high" : scanResult.riskScore >= 25 ? "risk-med" : "risk-low"}`}
                 >
-                  <span>RISK INDEX</span>
-                  <strong>{scanResult.riskScore}/100</strong>
+                  <span>SECURITY SCORE</span>
+                  <strong>
+                    {scanResult.security_score !== null && scanResult.security_score !== undefined
+                      ? `${scanResult.security_score}/100`
+                      : "Incomplete"}
+                  </strong>
+                  <small style={{ fontSize: "10px", opacity: 0.85 }}>
+                    {scanResult.security_grade || scanResult.assessment_status || "Assessed"} · Risk {scanResult.riskScore}/100
+                  </small>
                 </div>
                 <div className="verdict-text">
-                  <span className="verdict-tag">{scanResult.verdict}</span>
+                  <span className="verdict-tag">
+                    {scanResult.assessment_status ? `${scanResult.assessment_status.toUpperCase()} — ` : ""}
+                    {scanResult.verdict}
+                  </span>
                   <code className="scanned-url-text">
                     {scanResult.targetUrl}
                   </code>
+                  {scanResult.coverage_score !== undefined && (
+                    <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", marginTop: "4px" }}>
+                      Confidence: {scanResult.confidence_level || "MODERATE"} ({scanResult.confidence_score ?? 0}%) · Coverage: {scanResult.coverage_score}% ({scanResult.completed_checks}/{scanResult.total_checks} checks)
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -413,6 +469,41 @@ function WebProtection() {
                 </div>
               )}
 
+              {/* EXPANDABLE TECHNICAL DETAILS */}
+              <details style={{ marginTop: "12px", background: "var(--bg-surface-subtle)", border: "1px solid var(--border-subtle)", borderRadius: "8px", padding: "10px 12px" }}>
+                <summary style={{ cursor: "pointer", fontSize: "12px", fontWeight: 600, color: "#93c5fd" }}>
+                  Technical Details, Data Sources &amp; Unavailable Checks
+                </summary>
+                <div style={{ marginTop: "10px" }}>
+                  {scanResult.unavailable_checks && scanResult.unavailable_checks.length > 0 && (
+                    <div style={{ marginBottom: "10px", fontSize: "11.5px", color: "#fbbf24" }}>
+                      <strong>Checks not performed:</strong>{" "}
+                      {scanResult.unavailable_checks.map((u) => `${u.check} (${u.reason})`).join("; ")}
+                    </div>
+                  )}
+                  {scanResult.data_sources && scanResult.data_sources.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {scanResult.data_sources.map((ds, i) => (
+                        <span
+                          key={i}
+                          title={ds.details}
+                          style={{
+                            fontSize: "11px",
+                            padding: "3px 8px",
+                            borderRadius: "4px",
+                            background: "var(--bg-surface-subtle)",
+                            border: "1px solid var(--border-subtle)",
+                            color: ds.status === "VERIFIED" || ds.status === "CHECKED" ? "#86efac" : "#94a3b8",
+                          }}
+                        >
+                          {ds.source}: {ds.status}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </details>
+
               <div className="threat-mitigation-box">
                 <h4>Tactical Mitigation & Containment Strategy</h4>
                 <ul>
@@ -437,6 +528,21 @@ function WebProtection() {
               </div>
 
               <div className="action-buttons-row">
+                {scanResult.scan_id && (
+                  <button
+                    type="button"
+                    className="btn-export-telemetry"
+                    style={{
+                      background: "rgba(56, 189, 248, 0.16)",
+                      border: "1px solid rgba(56, 189, 248, 0.45)",
+                      color: "#38bdf8",
+                    }}
+                    onClick={() => navigate(`/reports/scan/${scanResult.scan_id}`)}
+                  >
+                    <FileText size={13} style={{ marginRight: "5px" }} />
+                    View Report
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn-block-domain"
@@ -474,17 +580,17 @@ function WebProtection() {
         ) : (
           <div
             style={{
-              background: "#0d0f14",
+              background: "var(--bg-surface-deep)",
               border: "1px dashed rgba(255,255,255,0.1)",
               borderRadius: "12px",
               padding: "50px 20px",
               textAlign: "center",
-              color: "#64748b",
+              color: "var(--text-secondary)",
             }}
           >
             <Globe2 size={40} style={{ margin: "0 auto 12px", opacity: 0.4 }} />
             <h4
-              style={{ color: "#e2e8f0", margin: "0 0 6px", fontSize: "16px" }}
+              style={{ color: "var(--text-primary)", margin: "0 0 6px", fontSize: "16px" }}
             >
               No URL Scanned Yet
             </h4>
@@ -495,6 +601,101 @@ function WebProtection() {
               live string entropy, detect homoglyphs, and evaluate phishing
               indicators.
             </p>
+          </div>
+        )}
+
+        {/* RECENT WEB SCAN REPORTS */}
+        {(recentReports.length > 0 || reportSearch.trim() !== "") && (
+          <div className="web-telemetry-card" style={{ marginTop: "22px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap", marginBottom: "12px" }}>
+              <h4 style={{ margin: 0, fontSize: "14px", color: "var(--text-primary)" }}>
+                Recent Web Scan Reports ({reportTotal})
+              </h4>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  value={reportSearch}
+                  onChange={(e) => {
+                    setReportSearch(e.target.value);
+                    setReportPage(1);
+                  }}
+                  placeholder="Search URL or verdict..."
+                  style={{
+                    background: "var(--bg-main, #090b0e)",
+                    border: "1px solid var(--border, rgba(255,255,255,0.12))",
+                    borderRadius: "6px",
+                    padding: "5px 10px",
+                    color: "var(--text-primary, #e2e8f0)",
+                    fontSize: "12px",
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-export-telemetry"
+                  onClick={() => navigate("/reports")}
+                >
+                  All Reports
+                </button>
+              </div>
+            </div>
+            {recentReports.length === 0 ? (
+              <div style={{ padding: "20px", textAlign: "center", color: "var(--text-secondary)", fontSize: "12.5px" }}>
+                No web scan reports match your search.
+              </div>
+            ) : (
+            <div style={{ display: "grid", gap: "8px" }}>
+              {recentReports.map((rep) => (
+                <div
+                  key={rep.scan_id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    background: "rgba(255,255,255,0.02)",
+                    border: "1px solid rgba(255,255,255,0.06)",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {rep.target}
+                    </div>
+                    <small style={{ color: "var(--text-secondary)", fontSize: "11px" }}>
+                      {rep.report_id} • {rep.verdict} ({rep.risk_score}/100) •{" "}
+                      {rep.created_at ? new Date(rep.created_at).toLocaleString() : "Recent"}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-export-telemetry"
+                    style={{
+                      background: "rgba(56, 189, 248, 0.14)",
+                      border: "1px solid rgba(56, 189, 248, 0.4)",
+                      color: "#38bdf8",
+                      flexShrink: 0,
+                    }}
+                    onClick={() => navigate(`/reports/scan/${rep.scan_id}`)}
+                  >
+                    <FileText size={13} style={{ marginRight: "5px" }} />
+                    View Report
+                  </button>
+                </div>
+              ))}
+            </div>
+            )}
+            <Pagination
+              page={reportPage}
+              pageSize={reportPageSize}
+              total={reportTotal}
+              totalPages={reportTotalPages}
+              onPageChange={(nextPage) => setReportPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setReportPageSize(nextSize);
+                setReportPage(1);
+              }}
+            />
           </div>
         )}
       </div>

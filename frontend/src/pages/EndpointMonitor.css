@@ -1,6 +1,6 @@
 .endpoint-page {
   min-height: 100vh;
-  background-color: #0d0f14;
+  background-color: var(--bg-surface-deep);
   color: #e5e7eb;
   padding: 30px 40px;
   box-sizing: border-box;
@@ -61,7 +61,7 @@
 }
 
 .endpoint-stat-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
   padding: 16px;
@@ -97,7 +97,7 @@
 
 /* Table Card */
 .endpoint-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 22px;

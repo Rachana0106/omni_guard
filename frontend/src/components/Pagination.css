@@ -1,0 +1,92 @@
+.omni-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 14px;
+  margin-top: 14px;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  font-size: 12.5px;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.omni-pagination-info strong {
+  color: var(--text-primary, #f1f5f9);
+}
+
+.omni-pagination-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.omni-page-numbers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.omni-page-btn,
+.omni-page-num {
+  background: var(--bg-main, #090b0e);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  color: var(--text-primary, #e2e8f0);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.omni-page-num {
+  min-width: 30px;
+  text-align: center;
+}
+
+.omni-page-num.active {
+  background: #d62d2d;
+  border-color: #d62d2d;
+  color: #ffffff;
+}
+
+.omni-page-btn:disabled,
+.omni-page-num:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.omni-page-num.active:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.omni-page-ellipsis {
+  padding: 0 4px;
+  color: var(--text-secondary, #94a3b8);
+}
+
+.omni-page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.omni-page-size select {
+  background: var(--bg-main, #090b0e);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  color: var(--text-primary, #e2e8f0);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .omni-pagination {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

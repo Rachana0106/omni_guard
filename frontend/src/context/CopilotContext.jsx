@@ -1,8 +1,8 @@
 import { createContext, useContext, useState, useEffect, useRef } from "react";
+import { API_BASE } from "../services/api";
 
 const CopilotContext = createContext(null);
 
-const API_BASE = "http://localhost:8000";
 
 const DEFAULT_WELCOME = {
   id: "welcome-1",
@@ -14,8 +14,14 @@ const DEFAULT_WELCOME = {
 };
 
 export function CopilotProvider({ children }) {
-  // Stored User
-  const storedUser = JSON.parse(localStorage.getItem("omniUser") || "{}");
+  // Stored User (safe parse)
+  const storedUser = (() => {
+    try {
+      return JSON.parse(localStorage.getItem("omniUser") || "{}") || {};
+    } catch {
+      return {};
+    }
+  })();
 
   // Load persisted history from localStorage or start fresh
   const [messages, setMessages] = useState(() => {
@@ -25,13 +31,15 @@ export function CopilotProvider({ children }) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
     return [DEFAULT_WELCOME];
   });
 
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
+  const inFlightRef = useRef(false);
+  const lastSendRef = useRef({ text: "", ts: 0 });
 
   // Active Page Context registered by whatever page is currently mounted
   const [activePageContext, setActivePageContext] = useState({
@@ -61,7 +69,7 @@ export function CopilotProvider({ children }) {
     try {
       // Keep only last 25 messages in storage to stay lightweight
       localStorage.setItem("omniCopilotMessages", JSON.stringify(messages.slice(-25)));
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
   }, [messages]);
 
   // Query Backend Copilot Status on mount
@@ -84,7 +92,7 @@ export function CopilotProvider({ children }) {
       utterance.rate = 1.05;
       utterance.pitch = 1.0;
       window.speechSynthesis.speak(utterance);
-    } catch (e) {}
+    } catch { /* ignore storage errors */ }
   };
 
   // Web Speech Recognition (Microphone input)
@@ -125,70 +133,96 @@ export function CopilotProvider({ children }) {
   // Dispatch message to OMNI Copilot
   const sendMessage = async (textOverride = null) => {
     const query = (textOverride || input).trim();
-    if (!query || isThinking) return;
+    if (!query || isThinking || inFlightRef.current) return;
+
+    // Prevent accidental rapid duplicate submissions of the same prompt
+    const now = Date.now();
+    if (lastSendRef.current.text === query && now - lastSendRef.current.ts < 1500) {
+      return;
+    }
+    lastSendRef.current = { text: query, ts: now };
+    inFlightRef.current = true;
+
+    const priorHistory = messages.slice(-10).map((m) => ({
+      sender: m.sender,
+      text: m.text,
+    }));
 
     const userMessage = {
-      id: `msg-${Date.now()}`,
+      id: `msg-${now}-${Math.random().toString(36).slice(2, 6)}`,
       sender: "user",
       text: query,
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
-    const updatedMessages = [...messages, userMessage];
-    setMessages(updatedMessages);
+    setMessages((prev) => [...prev, userMessage]);
     if (!textOverride) setInput("");
     setIsThinking(true);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 22000);
+
     try {
-      // Format history for backend
-      const historyPayload = updatedMessages.slice(-8).map((m) => ({
-        sender: m.sender,
-        text: m.text,
-      }));
+      const token = localStorage.getItem("omniToken") || sessionStorage.getItem("omniAdminToken") || "";
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
 
       const res = await fetch(`${API_BASE}/api/chat`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
+        signal: controller.signal,
         body: JSON.stringify({
           message: query,
-          history: historyPayload,
+          history: priorHistory,
           page_context: activePageContext,
           user_info: {
             name: storedUser.name || "Operator",
-            role: storedUser.role || "Security Analyst",
+            role: storedUser.role || "User",
             email: storedUser.email,
           },
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        const omniReply = {
-          id: `reply-${Date.now()}`,
-          sender: "omni",
-          text: data.reply || "Telemetry verified. Workspace nominal.",
-          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          mode: data.mode || "OMNI-Brain",
-          intent: data.intent || "GENERAL",
-          toolsUsed: data.tools_used,
-          contextSnapshot: data.context_snapshot,
-        };
-
-        setMessages((prev) => [...prev, omniReply]);
-        speakText(omniReply.text);
-      } else {
-        throw new Error("Copilot gateway error");
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `AI service returned HTTP ${res.status}`);
       }
-    } catch (err) {
-      const fallbackReply = {
-        id: `err-${Date.now()}`,
+
+      const data = await res.json();
+      if (!data?.reply) {
+        throw new Error("Empty response received from AI service.");
+      }
+
+      const omniReply = {
+        id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         sender: "omni",
-        text: `Active on ${activePageContext.page}. Systems running nominally. How can I guide your inspection?`,
+        text: data.reply,
         time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        mode: "Safe-Fallback",
+        mode: data.mode || "OMNI-Brain",
+        intent: data.intent || "GENERAL",
+        providerError: data.provider_error || null,
+        toolsUsed: data.tools_used,
+        contextSnapshot: data.context_snapshot,
       };
-      setMessages((prev) => [...prev, fallbackReply]);
+
+      setMessages((prev) => [...prev, omniReply]);
+      speakText(omniReply.text);
+    } catch (err) {
+      const reason = err?.name === "AbortError"
+        ? "Request timed out after 22 seconds. Please try again."
+        : (err?.message || "Unable to reach the OMNI Copilot backend.");
+      const errorReply = {
+        id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sender: "omni",
+        isError: true,
+        text: `**AI Request Failed**: ${reason}`,
+        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        mode: "Error",
+      };
+      setMessages((prev) => [...prev, errorReply]);
     } finally {
+      clearTimeout(timer);
+      inFlightRef.current = false;
       setIsThinking(false);
     }
   };

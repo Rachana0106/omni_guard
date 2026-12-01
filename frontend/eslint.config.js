@@ -17,5 +17,11 @@ export default defineConfig([
       globals: globals.browser,
       parserOptions: { ecmaFeatures: { jsx: true } },
     },
+    rules: {
+      'react-refresh/only-export-components': [
+        'error',
+        { allowExportNames: ['useCopilot', 'usePageCopilotContext', 'useRealtime', 'useTheme', 'THEME_STORAGE_KEY', 'normalizeThemeMode', 'getSystemTheme'] },
+      ],
+    },
   },
 ])

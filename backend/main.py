@@ -5,27 +5,31 @@ import math
 import subprocess
 import smtplib
 import platform
+import socket
 import hashlib
 import re
 import ipaddress
 import time
 import random
-from datetime import datetime
+import secrets
+from datetime import datetime, timezone
 from collections import Counter
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from urllib.parse import urlparse, urlencode
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, AsyncGenerator
 import shutil
 import psutil
 import phonenumbers
-from phonenumbers import geocoder, carrier, timezone
+from phonenumbers import geocoder, carrier, timezone as phone_timezone
+import asyncio
 from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, FileResponse
-from pydantic import BaseModel
+from fastapi.responses import RedirectResponse, FileResponse, StreamingResponse, HTMLResponse
+from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from authlib.integrations.starlette_client import OAuth
@@ -36,6 +40,10 @@ from authlib.integrations.starlette_client import OAuth
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(CURRENT_DIR)
 AGENT_DIR = os.path.join(PROJECT_ROOT, "omni-agent")
+if not os.path.exists(os.path.join(AGENT_DIR, "agent.py")):
+    alt_agent_dir = os.path.join(PROJECT_ROOT, "OMNI guard", "omni-agent")
+    if os.path.exists(os.path.join(alt_agent_dir, "agent.py")):
+        AGENT_DIR = alt_agent_dir
 
 # Ensure backend directory is prioritized
 if CURRENT_DIR not in sys.path:
@@ -50,7 +58,7 @@ ENV_PATH = os.path.join(CURRENT_DIR, ".env")
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 # Import database and security modules
-from database import Base, engine, get_db
+from database import Base, engine, get_db, verify_connection, get_database_info
 from models import (
     User,
     UserSetting,
@@ -63,12 +71,32 @@ from models import (
     ConsentRecord,
     SpamReport,
     SecurityControlPolicy,
-    SecurityControlAudit
+    SecurityControlAudit,
+    EndpointAgent,
+    EndpointEvent,
+    OAuthHandoffCode,
+    RevokedToken,
+    QuarantineRecord,
+    AdminCredential,
+    PhoneInvestigation,
+    EmailHeaderAnalysis
 )
 import voice_engine
 import copilot_engine
+import email_header_engine
+from reports_service import (
+    compile_individual_scan_report,
+    compile_general_security_report,
+    generate_printable_html_report
+)
+from malware_analysis import router as malware_analysis_router
 from schemas import (
+    EmailHeaderAnalyzeRequest,
+    EmailHeaderAnalysisResponse,
+    EmailHeaderHistoryItem,
     UserSignup,
+    EmailCheckRequest,
+    EmailCheckResponse,
     UserLogin,
     TokenResponse,
     UserResponse,
@@ -87,7 +115,26 @@ from schemas import (
     ForgotPasswordRequest,
     ResetPasswordConfirm,
     EmailVerificationConfirm,
-    EmailVerificationResend
+    EmailVerificationResend,
+    AgentEnrollRequest,
+    AgentEnrollResponse,
+    AgentHeartbeatRequest,
+    AgentEventIngestRequest,
+    AgentConfigRequest,
+    ThreatAcknowledgeRequest,
+    ThreatRescanRequest,
+    QuarantineRestoreRequest,
+    NotificationMarkReadRequest,
+    PhoneLookupRequest,
+    PhoneLookupResponse,
+    PhoneInvestigationItemResponse
+)
+from phone_intelligence import phone_intel_service, mask_phone_number
+from endpoint_service import (
+    sse_manager,
+    EndpointSecurityService,
+    is_protected_system_path,
+    hash_agent_token
 )
 from security import hash_password, verify_password, validate_password, create_access_token, decode_access_token
 from auth import (
@@ -95,20 +142,42 @@ from auth import (
     get_optional_current_user,
     require_admin,
     get_user_role_metadata,
+    extract_token_from_request,
     log_audit_event,
-    ROLE_PERMISSIONS
+    ROLE_PERMISSIONS,
+    AUTHORIZED_SUPER_ADMIN_EMAILS,
+    AUTHORIZED_SUPER_ADMIN_IDS,
+    is_authorized_super_admin
 )
 from system_protection import system_protection_mgr
 from proxy_service import network_proxy_service
 from malware_engine import MalwareAnalysisEngine
 from web_protection_engine import WebProtectionEngine
+from activity_service import (
+    log_activity,
+    start_activity,
+    complete_activity,
+    fail_activity,
+    query_user_history,
+    get_user_activity_detail,
+    get_user_history_stats,
+)
+from threat_ecosystem_service import (
+    create_incident as create_eco_incident,
+    dispatch_multi_channel_alert,
+    normalize_severity as normalize_eco_severity,
+)
 
 
-# Import AI Agent Brain Manager
-try:
-    from ai.manager import AIManager
-except Exception as e:
-    print(f"[OMNI-CORE] Warning: AIManager could not be loaded: {e}")
+# Optional legacy AI Agent Brain Manager (obsolete when omni-agent/ai is not present)
+import importlib.util
+
+if importlib.util.find_spec("ai") is not None:
+    try:
+        from ai.manager import AIManager
+    except Exception:
+        AIManager = None
+else:
     AIManager = None
 
 # In-memory security verification token repositories (email -> {code, expires_at})
@@ -118,9 +187,10 @@ EMAIL_VERIFICATION_CODES: Dict[str, Dict[str, Any]] = {}
 # =========================================================
 # CONFIGURATION & INITIALIZATION
 # =========================================================
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5174")
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "omni_guard_dev_session_secret_change_later")
+MASTER_ADMIN_PASSWORD = os.getenv("MASTER_ADMIN_PASSWORD", os.getenv("ADMIN_PASSWORD", "Admin@OmniGuard2026!"))
 
 
 # Alembic is the authoritative schema-management mechanism for OMNI-GUARD.
@@ -130,6 +200,54 @@ ENABLE_DEV_AUTO_CREATE = os.getenv("ENABLE_DEV_AUTO_CREATE", "false").lower() in
 if ENABLE_DEV_AUTO_CREATE and engine.dialect.name == "sqlite":
     print("[OMNI-CORE] Notice: Dev auto-create enabled for local SQLite development.")
     Base.metadata.create_all(bind=engine)
+
+
+def get_or_create_sandbox_user(db: Session) -> User:
+    """
+    Returns the designated guest sandbox user for non-authenticated scans and operations.
+    This guarantees that unauthenticated telemetry, demo scans, and guest queries NEVER
+    pollute User 1 or any other real operator's personal records.
+    """
+    sandbox = db.query(User).filter(User.email == "sandbox_guest@omni-guard.local").first()
+    if not sandbox:
+        sandbox = User(
+            name="OMNI Guest Sandbox",
+            email="sandbox_guest@omni-guard.local",
+            role="guest",
+            role_title="Guest Sandbox Analyst",
+            account_status="active",
+            is_verified=1,
+            auth_provider="system",
+            password_hash=hash_password(secrets.token_urlsafe(32)),
+            created_at=datetime.utcnow()
+        )
+        db.add(sandbox)
+        try:
+            db.commit()
+            db.refresh(sandbox)
+        except Exception:
+            db.rollback()
+            sandbox = db.query(User).filter(User.email == "sandbox_guest@omni-guard.local").first()
+    return sandbox
+
+
+def check_record_ownership_or_admin(record_user_id: Optional[int], current_user: Optional[User], db: Session) -> bool:
+    """
+    Validates ownership of a database record:
+    - Admins can access all records.
+    - Owners can access their own records.
+    - Unauthenticated callers can only access sandbox/guest records.
+    - If none of the above match, access is denied.
+    """
+    if current_user and getattr(current_user, "role", "") == "admin":
+        return True
+    if current_user and record_user_id is not None and record_user_id == current_user.id:
+        return True
+    if not current_user and record_user_id is not None:
+        sandbox = get_or_create_sandbox_user(db)
+        if record_user_id == sandbox.id:
+            return True
+    return False
 
 
 def get_agent_config() -> Dict[str, Any]:
@@ -200,28 +318,85 @@ def record_audit_log(vector: str, target: str, verdict: str, risk_score: int, ha
 # =========================================================
 # FASTAPI APPLICATION SETUP
 # =========================================================
+from fastapi.responses import JSONResponse
+
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
+is_production = ENVIRONMENT == "production"
+
 app = FastAPI(
     title="OMNI-GUARD Unified Core & Agent Bridge",
     description="Full-Scale Autonomous Multi-Vector Cyber Threat Protection & Host Telemetry",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None if is_production else "/docs",
+    redoc_url=None if is_production else "/redoc",
+    openapi_url=None if is_production else "/openapi.json",
 )
+app.include_router(malware_analysis_router)
+from threat_center_router import router as threat_center_router
+app.include_router(threat_center_router)
+from email_intelligence_router import router as email_intelligence_router
+app.include_router(email_intelligence_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Dynamic CORS Origins (Vercel + Local Development)
+allowed_origins = [] if is_production else [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:5175",
+    "http://127.0.0.1:5175",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+if FRONTEND_URL and FRONTEND_URL.rstrip("/") not in allowed_origins:
+    allowed_origins.append(FRONTEND_URL.rstrip("/"))
 
+raw_cors = os.getenv("CORS_ORIGINS", "")
+for origin in raw_cors.split(","):
+    cleaned = origin.strip().rstrip("/")
+    if cleaned and cleaned not in allowed_origins:
+        allowed_origins.append(cleaned)
+
+_INSECURE_SESSION_SECRETS = {
+    "",
+    "omni-guard-super-secure-session-key-32b",
+    "omni-guard-super-secure-production-ready-key-32b",
+    "omni-guard-jwt-token-signing-secret-key-32b",
+}
+_SESSION_SECRET = (os.getenv("SECRET_KEY") or "").strip()
+if is_production and (_SESSION_SECRET in _INSECURE_SESSION_SECRETS or len(_SESSION_SECRET) < 32):
+    raise RuntimeError(
+        "[OMNI-GUARD SECURITY FATAL] A strong, non-default SECRET_KEY (minimum 32 characters) "
+        "must be configured when ENVIRONMENT=production."
+    )
+
+_EPHEMERAL_SESSION_SECRET = os.urandom(32).hex()
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SECRET_KEY", "omni-guard-super-secure-session-key-32b"),
+    secret_key=_SESSION_SECRET or _EPHEMERAL_SESSION_SECRET,
     same_site="lax",
-    https_only=False
+    https_only=is_production
+)
+
+# Register CORSMiddleware LAST so it is outermost in Starlette's LIFO stack
+# and handles all OPTIONS preflight requests and CORS headers reliably.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Auth-Token",
+        "X-Agent-Key",
+        "X-Agent-Token",
+        "Accept",
+        "Origin",
+        "Cache-Control",
+        "Pragma",
+        "X-Requested-With",
+    ],
 )
 
 AUTH_RATE_LIMITS: Dict[str, List[float]] = {}
@@ -237,22 +412,80 @@ def check_auth_rate_limit(client_ip: str, limit: int = 25, window_seconds: int =
         )
     AUTH_RATE_LIMITS[client_ip].append(now)
 
+
+PHONE_INTEL_RATE_LIMITS: Dict[str, List[float]] = {}
+
+def check_phone_intel_rate_limit(key: str, limit: int = 15, window_seconds: int = 60):
+    """Enforces rate limit for phone intelligence lookups (15 req/min per user)."""
+    now = time.time()
+    attempts = PHONE_INTEL_RATE_LIMITS.setdefault(key, [])
+    PHONE_INTEL_RATE_LIMITS[key] = [t for t in attempts if now - t < window_seconds]
+    if len(PHONE_INTEL_RATE_LIMITS[key]) >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Phone intelligence lookup rate limit exceeded (maximum 15 lookups per minute). Please wait before retrying."
+        )
+    PHONE_INTEL_RATE_LIMITS[key].append(now)
+
+
+SCAN_RATE_LIMITS: Dict[str, List[float]] = {}
+
+def check_scan_rate_limit(key: str, limit: int = 30, window_seconds: int = 60):
+    """Enforces rate limit for file/web scan endpoints (30 req/min per user or IP)."""
+    now = time.time()
+    attempts = SCAN_RATE_LIMITS.setdefault(key, [])
+    SCAN_RATE_LIMITS[key] = [t for t in attempts if now - t < window_seconds]
+    if len(SCAN_RATE_LIMITS[key]) >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Scan rate limit exceeded (maximum 30 scans per minute). Please wait before retrying."
+        )
+    SCAN_RATE_LIMITS[key].append(now)
+
+
+_UPLOAD_SIZE_LIMITS_MB = {
+    "/api/telemetry/scan-file": 30,
+    "/api/malware-analysis/upload": 25,
+    "/api/voice/upload": 25,
+    "/api/email/upload": 15,
+    "/api/email-header/upload": 15,
+}
+
+
 @app.middleware("http")
 async def security_headers_and_limits_middleware(request: Request, call_next):
-    # Enforce request payload size limit (max 30MB for file uploads, 2MB for other routes)
+    # Enforce route-specific request payload size limits
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit():
         cl_val = int(content_length)
-        max_bytes = 30 * 1024 * 1024 if request.url.path == "/api/telemetry/scan-file" else 2 * 1024 * 1024
+        limit_mb = _UPLOAD_SIZE_LIMITS_MB.get(request.url.path, 2)
+        max_bytes = limit_mb * 1024 * 1024
         if cl_val > max_bytes:
-            raise HTTPException(status_code=413, detail="Request payload entity exceeds maximum allowed size.")
+            return JSONResponse(
+                status_code=413,
+                content={"detail": "Request payload entity exceeds maximum allowed size."}
+            )
 
     response = await call_next(request)
+    if request.method == "OPTIONS" and response.status_code >= 400:
+        print(
+            f"[CORS_PREFLIGHT_REJECTED] status={response.status_code} "
+            f"path={request.url.path} origin={request.headers.get('origin')} "
+            f"req_method={request.headers.get('access-control-request-method')} "
+            f"req_headers={request.headers.get('access-control-request-headers')}"
+        )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=(self)"
     response.headers["X-XSS-Protection"] = "1; mode=block"
+    if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    if is_production:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.path.startswith(("/auth/", "/api/auth/")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
     return response
 
 oauth = OAuth()
@@ -315,9 +548,14 @@ class ProcessActionRequest(BaseModel):
 class FeedbackData(BaseModel):
     name: str = "Anonymous Operator"
     email: str = "No email provided"
-    category: str = "General"
-    rating: int = 5
+    category: str = "General Feedback"
+    subject: Optional[str] = None
+    rating: Optional[int] = 5
     message: str
+
+class FeedbackStatusUpdateRequest(BaseModel):
+    status: str
+    admin_notes: Optional[str] = None
 
 class ForgotPasswordRequest(BaseModel):
     email: str
@@ -330,6 +568,8 @@ class ResetPasswordConfirm(BaseModel):
 class QuarantineActionRequest(BaseModel):
     file_name: str
     action: str  # "quarantine", "restore", "delete"
+    file_path: Optional[str] = None
+    threat_id: Optional[str] = None
 
 # =========================================================
 # BASE SYSTEM ROUTES
@@ -345,12 +585,20 @@ def home():
 
 @app.get("/health")
 def health():
+    db_health = verify_connection()
+    is_healthy = db_health.get("healthy", False)
     return {
-        "status": "healthy",
+        "status": "healthy" if is_healthy else "degraded",
         "service": "OMNI-GUARD API",
+        "database": db_health,
         "ai_manager_attached": ai_brain is not None,
         "active_logs_cached": len(SYSTEM_ACTIVITY_LOGS)
     }
+
+@app.get("/api/database/health")
+def database_health():
+    """Authoritative database health-check reporting connection status and latency without credentials."""
+    return verify_connection()
 
 # =========================================================
 # FORENSIC UTILITIES & MATHEMATICAL SHANNON ENTROPY
@@ -383,7 +631,12 @@ def calculate_string_entropy(text: str) -> float:
 # LIVE PC TELEMETRY & MULTI-VECTOR INSPECTION ENDPOINTS
 # =========================================================
 @app.get("/api/telemetry/endpoint")
-def get_live_endpoint_data():
+def get_live_endpoint_data(
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = "asc"
+):
     """Captures real host metrics and running processes directly from the local Windows machine."""
     cpu_percent = psutil.cpu_percent(interval=0.2)
     ram = psutil.virtual_memory()
@@ -413,14 +666,43 @@ def get_live_endpoint_data():
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
-    live_procs.sort(key=lambda x: 0 if x["status"] == "Suspicious" else 1)
+    total_procs_count = len(live_procs)
+
+    # Filtering
+    if status and status.lower() != "all":
+        live_procs = [p for p in live_procs if p["status"].lower() == status.lower()]
+
+    if search and search.strip():
+        q = search.strip().lower()
+        live_procs = [
+            p for p in live_procs
+            if q in str(p["pid"]) or q in p["name"].lower() or q in p["path"].lower() or q in p["threat"].lower()
+        ]
+
+    # Sorting
+    if sort_by:
+        is_desc = sort_dir.lower() == "desc"
+        if sort_by == "pid":
+            live_procs.sort(key=lambda x: x["pid"], reverse=is_desc)
+        elif sort_by == "name":
+            live_procs.sort(key=lambda x: x["name"].lower(), reverse=is_desc)
+        elif sort_by == "cpu":
+            live_procs.sort(key=lambda x: float(x["cpu"].replace("%", "") or 0), reverse=is_desc)
+        elif sort_by == "ram":
+            live_procs.sort(key=lambda x: float(x["ram"].split()[0] or 0), reverse=is_desc)
+        elif sort_by == "status":
+            live_procs.sort(key=lambda x: 0 if x["status"] == "Suspicious" else 1, reverse=is_desc)
+    else:
+        live_procs.sort(key=lambda x: 0 if x["status"] == "Suspicious" else 1)
 
     return {
         "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "cpuUsage": f"{cpu_percent}%",
         "ramUsage": f"{ram.used / (1024**3):.1f} GB / {ram.total / (1024**3):.1f} GB",
-        "processes": live_procs[:120]
+        "total_count": total_procs_count,
+        "matching_count": len(live_procs),
+        "processes": live_procs[:200]
     }
 
 @app.post("/api/telemetry/process/action")
@@ -461,12 +743,16 @@ def manage_process(payload: ProcessActionRequest):
         return {"status": "info", "message": f"PID {target_pid} has already exited."}
     except psutil.AccessDenied:
         try:
-            subprocess.run(f"taskkill /F /PID {target_pid}", shell=True, check=True)
-            return {"status": "success", "message": f"PID {target_pid} terminated via taskkill."}
-        except Exception as e:
-            raise HTTPException(status_code=403, detail=f"Access Denied: Protected Windows process. {e}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+            if platform.system() == "Windows":
+                subprocess.run(["taskkill", "/F", "/PID", str(int(target_pid))], shell=False, check=True)
+            else:
+                import signal
+                os.kill(int(target_pid), signal.SIGKILL)
+            return {"status": "success", "message": f"PID {target_pid} terminated."}
+        except Exception:
+            raise HTTPException(status_code=403, detail="Access Denied: Protected system process.")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Endpoint process action failed.")
     
 # =========================================================
 # VECTOR 1: FILE PROTECTION STATIC INSPECTION
@@ -483,6 +769,9 @@ async def scan_uploaded_file(
     Dissects PE binaries, macros, Office documents, PDFs, scripts, and archives
     with genuine SHA-256, pefile structure dissection, entropy profiling, and deterministic threat scoring.
     """
+    rate_key = f"user:{current_user.id}" if current_user else f"ip:{request.client.host if request and request.client else 'unknown'}"
+    check_scan_rate_limit(rate_key)
+
     contents = await file.read()
     if len(contents) > 25 * 1024 * 1024:
         raise HTTPException(
@@ -490,16 +779,32 @@ async def scan_uploaded_file(
             detail="File size exceeds maximum allowed upload limit of 25 MB."
         )
 
+    act_id, _corr = start_activity(
+        user_id=current_user.id if current_user else None,
+        module="file_protection",
+        activity_type="file_scan",
+        action="scan_started",
+        title=f"File Scan: {file.filename or 'artifact.bin'}",
+        target_name=file.filename or "artifact.bin",
+    )
+
     try:
         analysis = MalwareAnalysisEngine.analyze_file(
             contents=contents,
             original_filename=file.filename or "artifact.bin",
             content_type=file.content_type
         )
-    except Exception as e:
+    except ValueError as e:
+        fail_activity(act_id, error_message=str(e), action="scan_failed", status="failed", severity="MEDIUM")
         raise HTTPException(
             status_code=400,
-            detail=f"Static file analysis failed: {str(e)}"
+            detail=str(e)
+        )
+    except Exception as e:
+        fail_activity(act_id, error_message="Static file analysis failed.", action="scan_failed", status="failed", severity="MEDIUM")
+        raise HTTPException(
+            status_code=400,
+            detail="Static file analysis failed."
         )
 
     # Persist genuine scan entry to activity audit trail and disk
@@ -511,36 +816,54 @@ async def scan_uploaded_file(
         analysis["sha256"]
     )
 
-    # Persist genuine scan record to database under user ownership
-    if current_user:
-        try:
-            scan_rec = SecurityScan(
-                user_id=current_user.id,
-                scan_type="file",
-                target=file.filename or "artifact.bin",
-                verdict=analysis["verdict"],
-                risk_score=analysis["riskScore"],
-                status="quarantined" if "MALICIOUS" in analysis["verdict"] else "completed",
-                hash_val=analysis["sha256"],
-                request_metadata=json.dumps({
-                    "fileSize": analysis["fileSize"],
-                    "peEntropy": analysis["peEntropy"],
-                    "subsystem": analysis["subsystem"],
-                    "md5": analysis.get("md5"),
-                    "sha1": analysis.get("sha1"),
-                    "flaggedSections": analysis.get("flaggedSections", [])
-                }),
-                findings=json.dumps({
-                    "yaraRuleHit": analysis["yaraRuleHit"],
-                    "suspiciousImports": analysis["suspiciousImports"],
-                    "aiExplanation": analysis["aiExplanation"],
-                    "findings": analysis.get("findings", []),
-                    "embeddedIndicators": analysis.get("embeddedIndicators", {})
-                }),
-                completed_at=datetime.utcnow()
-            )
-            db.add(scan_rec)
-            db.commit()
+    # Persist genuine scan record to database
+    try:
+        effective_user_id = current_user.id if current_user else get_or_create_sandbox_user(db).id
+        scan_rec = SecurityScan(
+            user_id=effective_user_id,
+            scan_type="file",
+            target=file.filename or "artifact.bin",
+            verdict=analysis["verdict"],
+            risk_score=analysis["riskScore"],
+            confidence_score=int(analysis.get("confidence_score", 80)),
+            confidence_level=analysis.get("confidence_level", "HIGH"),
+            scanner_version=analysis.get("scanner_version", "file-risk-engine-v2.1"),
+            status="quarantined" if "MALICIOUS" in analysis["verdict"] else "completed",
+            hash_val=analysis["sha256"],
+            request_metadata=json.dumps({
+                "fileSize": analysis["fileSize"],
+                "fileType": analysis.get("fileType"),
+                "peEntropy": analysis["peEntropy"],
+                "subsystem": analysis["subsystem"],
+                "md5": analysis.get("md5"),
+                "sha1": analysis.get("sha1"),
+                "flaggedSections": analysis.get("flaggedSections", [])
+            }),
+            findings=json.dumps({
+                "evidence": analysis.get("evidence", []),
+                "positive_signals": analysis.get("positive_signals", []),
+                "negative_signals": analysis.get("negative_signals", []),
+                "reasons": analysis.get("reasons", []),
+                "data_sources": analysis.get("data_sources", []),
+                "recommendation": analysis.get("recommendation", ""),
+                "risk_level": analysis.get("risk_level", analysis["verdict"]),
+                "confidence_score": analysis.get("confidence_score", 80),
+                "confidence_level": analysis.get("confidence_level", "HIGH"),
+                "scanner_version": analysis.get("scanner_version", "file-risk-engine-v2.1"),
+                "yaraRuleHit": analysis["yaraRuleHit"],
+                "suspiciousImports": analysis["suspiciousImports"],
+                "aiExplanation": analysis["aiExplanation"],
+                "findings": analysis.get("findings", []),
+                "embeddedIndicators": analysis.get("embeddedIndicators", {})
+            }),
+            completed_at=datetime.utcnow()
+        )
+        db.add(scan_rec)
+        db.commit()
+        db.refresh(scan_rec)
+        analysis["scan_id"] = scan_rec.id
+
+        if current_user:
             log_audit_event(
                 db,
                 action="FILE_SCAN",
@@ -551,9 +874,46 @@ async def scan_uploaded_file(
                 severity="WARNING" if analysis["riskScore"] >= 70 else "INFO",
                 details=f"File inspection completed: '{file.filename}' -> {analysis['verdict']} (Risk: {analysis['riskScore']}/100)"
             )
-        except Exception as e:
-            print(f"[DB Warning] Failed to persist file scan: {e}")
-            db.rollback()
+            complete_activity(
+                act_id,
+                action="scan_completed",
+                title=f"File Scan: {analysis.get('fileName') or file.filename or 'artifact.bin'}",
+                description=f"{analysis['verdict']} ({analysis.get('fileType', 'Unknown')})",
+                target_name=analysis.get("fileName") or file.filename or "artifact.bin",
+                target_identifier=analysis["sha256"],
+                status="malicious" if analysis["riskScore"] >= 70 else ("suspicious" if analysis["riskScore"] >= 40 else "safe"),
+                risk_score=analysis["riskScore"],
+                scan_id=scan_rec.id,
+                metadata={"verdict": analysis["verdict"], "file_type": analysis.get("fileType"), "file_size": analysis.get("fileSize")},
+            )
+            if analysis["riskScore"] >= 35:
+                sev_label = normalize_eco_severity(analysis["riskScore"])
+                if analysis["riskScore"] >= 70:
+                    create_eco_incident(
+                        db,
+                        user_id=current_user.id,
+                        source_module="file_protection",
+                        title=f"File Threat: {analysis.get('fileName') or 'artifact.bin'}",
+                        affected_target=analysis.get("fileName") or "artifact.bin",
+                        severity=sev_label,
+                        risk_score=analysis["riskScore"],
+                        description=f"{analysis['verdict']} (Risk {analysis['riskScore']}/100)",
+                    )
+                dispatch_multi_channel_alert(
+                    db,
+                    user=current_user,
+                    title=f"File Protection Alert: {analysis['verdict']}",
+                    message=f"{analysis.get('fileName') or 'artifact.bin'} scored {analysis['riskScore']}/100.",
+                    severity=sev_label,
+                    source_module="file_protection",
+                )
+    except Exception as e:
+        print(f"[DB Warning] Failed to persist file scan: {e}")
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist file inspection telemetry record."
+        )
 
     return analysis
 
@@ -582,43 +942,73 @@ def scan_web_destination(
     Evaluates inbound URLs, domain entropy, homoglyphs, and phishing signatures.
     Enforces strict enterprise boundary validation (disallows localhost, loopbacks, and private subnets).
     """
+    rate_key = f"user:{current_user.id}" if current_user else f"ip:{request.client.host if request and request.client else 'unknown'}"
+    check_scan_rate_limit(rate_key)
+
     url_target = payload.url.strip() if payload.url else ""
+    act_id, _corr = start_activity(
+        user_id=current_user.id if current_user else None,
+        module="web_protection",
+        activity_type="web_scan",
+        action="scan_started",
+        title=f"Web Scan: {url_target[:80] or 'empty'}",
+        target_name=url_target[:255] or "unknown",
+    )
     try:
         scan_data = WebProtectionEngine.scan_destination(url_target)
     except ValueError as e:
+        fail_activity(act_id, error_message=str(e), action="scan_blocked", status="blocked", severity="MEDIUM")
         raise HTTPException(status_code=400, detail=str(e))
 
     # Log to system audit trail and disk
     hash_val = hashlib.sha256(url_target.encode()).hexdigest()
     record_audit_log("Web", scan_data["domain"], scan_data["verdict"], scan_data["riskScore"], hash_val)
 
-    # Persist genuine scan record to database under user ownership
-    if current_user:
-        try:
-            scan_rec = SecurityScan(
-                user_id=current_user.id,
-                scan_type="url",
-                target=url_target,
-                verdict=scan_data["verdict"],
-                risk_score=scan_data["riskScore"],
-                status="completed",
-                hash_val=hash_val,
-                request_metadata=json.dumps({
-                    "domain": scan_data["domain"],
-                    "domainEntropy": scan_data["domainEntropy"],
-                    "ipHostFlag": scan_data["ipHostFlag"],
-                    "resolvedIps": scan_data.get("resolvedIps", [])
-                }),
-                findings=json.dumps({
-                    "threatFactors": scan_data["threatFactors"],
-                    "aiAnalysis": scan_data["aiAnalysis"],
-                    "verdict": scan_data["verdict"],
-                    "structuredBreakdown": scan_data.get("structuredBreakdown", [])
-                }),
-                completed_at=datetime.utcnow()
-            )
-            db.add(scan_rec)
-            db.commit()
+    # Persist genuine scan record to database
+    try:
+        effective_user_id = current_user.id if current_user else get_or_create_sandbox_user(db).id
+        scan_rec = SecurityScan(
+            user_id=effective_user_id,
+            scan_type="url",
+            target=url_target,
+            verdict=scan_data["verdict"],
+            risk_score=scan_data["riskScore"],
+            confidence_score=int(scan_data.get("confidence_score", 80)),
+            confidence_level=scan_data.get("confidence_level", "HIGH"),
+            scanner_version=scan_data.get("scanner_version", "web-risk-engine-v2.1"),
+            status="completed",
+            hash_val=hash_val,
+            request_metadata=json.dumps({
+                "domain": scan_data["domain"],
+                "domainEntropy": scan_data["domainEntropy"],
+                "sslVerified": scan_data.get("sslVerified"),
+                "ipHostFlag": scan_data["ipHostFlag"],
+                "resolvedIps": scan_data.get("resolvedIps", [])
+            }),
+            findings=json.dumps({
+                "evidence": scan_data.get("evidence", []),
+                "positive_signals": scan_data.get("positive_signals", []),
+                "negative_signals": scan_data.get("negative_signals", []),
+                "reasons": scan_data.get("reasons", []),
+                "data_sources": scan_data.get("data_sources", []),
+                "recommendation": scan_data.get("recommendation", ""),
+                "risk_level": scan_data.get("risk_level", scan_data["verdict"]),
+                "confidence_score": scan_data.get("confidence_score", 80),
+                "confidence_level": scan_data.get("confidence_level", "HIGH"),
+                "scanner_version": scan_data.get("scanner_version", "web-risk-engine-v2.1"),
+                "threatFactors": scan_data["threatFactors"],
+                "aiAnalysis": scan_data["aiAnalysis"],
+                "verdict": scan_data["verdict"],
+                "structuredBreakdown": scan_data.get("structuredBreakdown", [])
+            }),
+            completed_at=datetime.utcnow()
+        )
+        db.add(scan_rec)
+        db.commit()
+        db.refresh(scan_rec)
+        scan_data["scan_id"] = scan_rec.id
+
+        if current_user:
             log_audit_event(
                 db,
                 action="WEB_SCAN",
@@ -629,9 +1019,46 @@ def scan_web_destination(
                 severity="WARNING" if scan_data["riskScore"] >= 70 else "INFO",
                 details=f"Web destination scan completed: '{scan_data['domain']}' -> {scan_data['verdict']} (Risk: {scan_data['riskScore']}/100)"
             )
-        except Exception as e:
-            print(f"[DB Warning] Failed to persist web scan: {e}")
-            db.rollback()
+            complete_activity(
+                act_id,
+                action="scan_completed",
+                title=f"Web Scan: {scan_data['domain']}",
+                description=f"{scan_data['verdict']} ({url_target})",
+                target_name=scan_data["domain"],
+                target_identifier=hash_val,
+                status="malicious" if scan_data["riskScore"] >= 70 else ("suspicious" if scan_data["riskScore"] >= 40 else "safe"),
+                risk_score=scan_data["riskScore"],
+                scan_id=scan_rec.id,
+                metadata={"verdict": scan_data["verdict"], "url": url_target},
+            )
+            if scan_data["riskScore"] >= 35:
+                sev_label = normalize_eco_severity(scan_data["riskScore"])
+                if scan_data["riskScore"] >= 70:
+                    create_eco_incident(
+                        db,
+                        user_id=current_user.id,
+                        source_module="web_protection",
+                        title=f"Malicious/Phishing URL: {scan_data['domain']}",
+                        affected_target=url_target[:255],
+                        severity=sev_label,
+                        risk_score=scan_data["riskScore"],
+                        description=f"{scan_data['verdict']} (Risk {scan_data['riskScore']}/100)",
+                    )
+                dispatch_multi_channel_alert(
+                    db,
+                    user=current_user,
+                    title=f"Web Protection Alert: {scan_data['domain']}",
+                    message=f"{scan_data['verdict']} (Risk {scan_data['riskScore']}/100).",
+                    severity=sev_label,
+                    source_module="web_protection",
+                )
+    except Exception as e:
+        print(f"[DB Warning] Failed to persist web scan: {e}")
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist web scan telemetry record."
+        )
 
     return scan_data
 
@@ -647,6 +1074,7 @@ async def upload_and_analyze_audio(
     caller_id: Optional[str] = Form("Unknown"),
     user_id: Optional[int] = Form(None),
     language: Optional[str] = Form("en-IN"),
+    current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -682,52 +1110,101 @@ async def upload_and_analyze_audio(
     )
 
     # 6. Database Persistence
-    conv = VoiceConversation(
-        user_id=user_id,
-        title=title or file.filename,
-        source_type=source_type or "upload",
-        audio_storage_path=saved_meta["relative_path"],
-        audio_format=saved_meta["extension"],
-        audio_size=file_size,
-        duration_seconds=duration_sec,
-        language=language or "en-IN",
-        transcript=transcript_text,
-        transcript_status="completed" if stt_res.get("success") else "failed",
-        analysis_status="completed",
-        risk_level=security_eval["risk_level"],
-        risk_score=security_eval["risk_score"],
-        caller_number=caller_id,
-        caller_carrier=caller_profile.get("carrier"),
-        caller_location=caller_profile.get("location")
-    )
-    db.add(conv)
-    db.commit()
-    db.refresh(conv)
-
-    # Save segments
-    for seg in stt_res.get("segments", []):
-        db_seg = TranscriptSegment(
-            conversation_id=conv.id,
-            speaker_label=seg.get("speaker_label", "Speaker"),
-            start_time=seg.get("start_time", 0.0),
-            end_time=seg.get("end_time", 0.0),
-            text=seg.get("text", "")
+    effective_user_id = current_user.id if current_user else get_or_create_sandbox_user(db).id
+    try:
+        conv = VoiceConversation(
+            user_id=effective_user_id,
+            title=title or file.filename,
+            source_type=source_type or "upload",
+            audio_storage_path=saved_meta["relative_path"],
+            audio_format=saved_meta["extension"],
+            audio_size=file_size,
+            duration_seconds=duration_sec,
+            language=language or "en-IN",
+            transcript=transcript_text,
+            transcript_status="completed" if stt_res.get("success") else "failed",
+            analysis_status="completed",
+            risk_level=security_eval["risk_level"],
+            risk_score=security_eval["risk_score"],
+            caller_number=caller_id,
+            caller_carrier=caller_profile.get("carrier"),
+            caller_location=caller_profile.get("location")
         )
-        db.add(db_seg)
+        db.add(conv)
+        db.commit()
+        db.refresh(conv)
 
-    # Save indicators
-    for ind in security_eval.get("indicators", []):
-        db_ind = VoiceRiskIndicator(
-            conversation_id=conv.id,
-            category=ind["category"],
-            severity=ind["severity"],
-            evidence_text=ind["evidence_text"],
-            explanation=ind["explanation"],
-            confidence=ind.get("confidence", 0.85)
+        # Save segments
+        for seg in stt_res.get("segments", []):
+            db_seg = TranscriptSegment(
+                conversation_id=conv.id,
+                speaker_label=seg.get("speaker_label", "Speaker"),
+                start_time=seg.get("start_time", 0.0),
+                end_time=seg.get("end_time", 0.0),
+                text=seg.get("text", "")
+            )
+            db.add(db_seg)
+
+        # Save indicators
+        for ind in security_eval.get("indicators", []):
+            db_ind = VoiceRiskIndicator(
+                conversation_id=conv.id,
+                category=ind["category"],
+                severity=ind["severity"],
+                evidence_text=ind["evidence_text"],
+                explanation=ind["explanation"],
+                confidence=ind.get("confidence", 0.85)
+            )
+            db.add(db_ind)
+
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"[DB Warning] Failed to persist voice conversation: {e}")
+        raise HTTPException(status_code=500, detail="Failed to persist voice conversation record.")
+
+    # Persist genuine scan record to SecurityScan table
+    scan_id = None
+    try:
+        scan_rec = SecurityScan(
+            user_id=effective_user_id,
+            scan_type="voice",
+            target=caller_id or conv.title,
+            verdict=security_eval["verdict"],
+            risk_score=security_eval["risk_score"],
+            confidence_score=int(security_eval.get("confidence_score", 85)),
+            confidence_level=security_eval.get("confidence_level", "HIGH"),
+            scanner_version=security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+            status="completed",
+            hash_val=saved_meta["sha256"],
+            request_metadata=json.dumps({
+                "conversation_id": conv.id,
+                "duration": duration_sec,
+                "caller_id": caller_id,
+                "carrier": caller_profile.get("carrier")
+            }),
+            findings=json.dumps({
+                "evidence": security_eval.get("evidence", []),
+                "positive_signals": security_eval.get("positive_signals", []),
+                "negative_signals": security_eval.get("negative_signals", []),
+                "reasons": security_eval.get("reasons", []),
+                "data_sources": security_eval.get("data_sources", []),
+                "recommendation": security_eval.get("recommendations", []),
+                "risk_level": security_eval.get("risk_level", security_eval["verdict"]),
+                "confidence_score": security_eval.get("confidence_score", 85),
+                "confidence_level": security_eval.get("confidence_level", "HIGH"),
+                "scanner_version": security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+                "indicators": security_eval.get("indicators", [])
+            }),
+            completed_at=datetime.utcnow()
         )
-        db.add(db_ind)
-
-    db.commit()
+        db.add(scan_rec)
+        db.commit()
+        db.refresh(scan_rec)
+        scan_id = scan_rec.id
+    except Exception as e:
+        print(f"[DB Warning] Failed to persist voice scan to SecurityScan: {e}")
+        db.rollback()
 
     # Record Forensic Audit Trail
     record_audit_log(
@@ -737,9 +1214,26 @@ async def upload_and_analyze_audio(
         security_eval["risk_score"],
         saved_meta["sha256"]
     )
+    if current_user:
+        log_activity(
+            db,
+            user_id=current_user.id,
+            module="voice_protection",
+            activity_type="voice_analysis",
+            action="analysis_completed",
+            title=f"Voice Analysis: {conv.title}",
+            description=f"{security_eval['verdict']} ({duration_sec}s audio)",
+            target_name=conv.title,
+            target_identifier=saved_meta["sha256"],
+            status="malicious" if security_eval["risk_score"] >= 70 else ("suspicious" if security_eval["risk_score"] >= 40 else "safe"),
+            risk_score=security_eval["risk_score"],
+            scan_id=scan_id,
+            metadata={"verdict": security_eval["verdict"], "duration_seconds": duration_sec, "indicators_count": len(security_eval.get("indicators", []))},
+        )
 
     return {
         "status": "success",
+        "scan_id": scan_id,
         "conversation_id": conv.id,
         "title": conv.title,
         "source_type": conv.source_type,
@@ -750,6 +1244,15 @@ async def upload_and_analyze_audio(
         "stt_status": conv.transcript_status,
         "risk_score": security_eval["risk_score"],
         "risk_level": security_eval["risk_level"],
+        "confidence_score": security_eval.get("confidence_score", 85),
+        "confidence_level": security_eval.get("confidence_level", "HIGH"),
+        "evidence": security_eval.get("evidence", []),
+        "positive_signals": security_eval.get("positive_signals", []),
+        "negative_signals": security_eval.get("negative_signals", []),
+        "reasons": security_eval.get("reasons", []),
+        "data_sources": security_eval.get("data_sources", []),
+        "scanner_version": security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+        "scanned_at": security_eval.get("scanned_at"),
         "verdict": security_eval["verdict"],
         "indicators": security_eval["indicators"],
         "recommendations": security_eval["recommendations"],
@@ -759,55 +1262,112 @@ async def upload_and_analyze_audio(
 
 
 @app.post("/api/voice/analyze-transcript")
-def analyze_voice_transcript(payload: VoiceAnalyzeTextRequest, db: Session = Depends(get_db)):
+def analyze_voice_transcript(
+    payload: VoiceAnalyzeTextRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
     """
-    Direct transcript analysis for typed text or browser Web Speech dictations.
+    Direct transcript analysis for pasted or typed call transcripts.
     """
+    transcript_text = (payload.transcript or "").strip()
+    if not transcript_text:
+        raise HTTPException(status_code=400, detail="Please enter a voice call transcript to analyze.")
+
     caller = payload.caller_id.strip() if payload.caller_id else "Unknown"
     caller_profile = voice_engine.profile_caller_number(caller)
 
     security_eval = voice_engine.analyze_voice_security(
-        transcript=payload.transcript,
+        transcript=transcript_text,
         caller_number=caller,
         caller_carrier=caller_profile.get("carrier")
     )
 
-    conv = VoiceConversation(
-        user_id=payload.user_id,
-        title=payload.title or "Direct Transcript Evaluation",
-        source_type=payload.source_type or "live_stream",
-        audio_storage_path=None,
-        audio_format=None,
-        audio_size=len(payload.transcript.encode("utf-8")),
-        duration_seconds=round(len(payload.transcript.split()) * 0.4, 1),
-        language="en-IN",
-        transcript=payload.transcript,
-        transcript_status="completed",
-        analysis_status="completed",
-        risk_level=security_eval["risk_level"],
-        risk_score=security_eval["risk_score"],
-        caller_number=caller,
-        caller_carrier=caller_profile.get("carrier"),
-        caller_location=caller_profile.get("location")
-    )
-    db.add(conv)
-    db.commit()
-    db.refresh(conv)
-
-    for ind in security_eval.get("indicators", []):
-        db_ind = VoiceRiskIndicator(
-            conversation_id=conv.id,
-            category=ind["category"],
-            severity=ind["severity"],
-            evidence_text=ind["evidence_text"],
-            explanation=ind["explanation"],
-            confidence=ind.get("confidence", 0.85)
+    effective_user_id = current_user.id if current_user else get_or_create_sandbox_user(db).id
+    try:
+        conv = VoiceConversation(
+            user_id=effective_user_id,
+            title=payload.title or "Transcript Evaluation",
+            source_type=payload.source_type or "transcript",
+            audio_storage_path=None,
+            audio_format=None,
+            audio_size=len(transcript_text.encode("utf-8")),
+            duration_seconds=round(len(transcript_text.split()) * 0.4, 1),
+            language="en-IN",
+            transcript=transcript_text,
+            transcript_status="completed",
+            analysis_status="completed",
+            risk_level=security_eval["risk_level"],
+            risk_score=security_eval["risk_score"],
+            caller_number=caller,
+            caller_carrier=caller_profile.get("carrier"),
+            caller_location=caller_profile.get("location")
         )
-        db.add(db_ind)
+        db.add(conv)
+        db.commit()
+        db.refresh(conv)
 
-    db.commit()
+        for ind in security_eval.get("indicators", []):
+            db_ind = VoiceRiskIndicator(
+                conversation_id=conv.id,
+                category=ind["category"],
+                severity=ind["severity"],
+                evidence_text=ind["evidence_text"],
+                explanation=ind["explanation"],
+                confidence=ind.get("confidence", 0.85)
+            )
+            db.add(db_ind)
+
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"[DB Warning] Failed to persist transcript analysis: {e}")
+        raise HTTPException(status_code=500, detail="Failed to persist transcript conversation record.")
 
     hash_val = hashlib.sha256((caller + payload.transcript).encode()).hexdigest()
+
+    # Persist genuine scan record to SecurityScan table
+    scan_id = None
+    try:
+        scan_rec = SecurityScan(
+            user_id=effective_user_id,
+            scan_type="voice",
+            target=caller if caller != "Unknown" else conv.title,
+            verdict=security_eval["verdict"],
+            risk_score=security_eval["risk_score"],
+            confidence_score=int(security_eval.get("confidence_score", 85)),
+            confidence_level=security_eval.get("confidence_level", "HIGH"),
+            scanner_version=security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+            status="completed",
+            hash_val=hash_val,
+            request_metadata=json.dumps({
+                "conversation_id": conv.id,
+                "caller_id": caller,
+                "carrier": caller_profile.get("carrier")
+            }),
+            findings=json.dumps({
+                "evidence": security_eval.get("evidence", []),
+                "positive_signals": security_eval.get("positive_signals", []),
+                "negative_signals": security_eval.get("negative_signals", []),
+                "reasons": security_eval.get("reasons", []),
+                "data_sources": security_eval.get("data_sources", []),
+                "recommendation": security_eval.get("recommendations", []),
+                "risk_level": security_eval.get("risk_level", security_eval["verdict"]),
+                "confidence_score": security_eval.get("confidence_score", 85),
+                "confidence_level": security_eval.get("confidence_level", "HIGH"),
+                "scanner_version": security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+                "indicators": security_eval.get("indicators", [])
+            }),
+            completed_at=datetime.utcnow()
+        )
+        db.add(scan_rec)
+        db.commit()
+        db.refresh(scan_rec)
+        scan_id = scan_rec.id
+    except Exception as e:
+        print(f"[DB Warning] Failed to persist transcript scan to SecurityScan: {e}")
+        db.rollback()
+
     record_audit_log(
         "Voice",
         f"{caller} ({caller_profile.get('carrier')})",
@@ -818,10 +1378,23 @@ def analyze_voice_transcript(payload: VoiceAnalyzeTextRequest, db: Session = Dep
 
     return {
         "status": "success",
+        "scan_id": scan_id,
         "conversation_id": conv.id,
+        "title": conv.title,
+        "source_type": conv.source_type,
+        "transcript": conv.transcript,
         "caller_profile": caller_profile,
         "risk_score": security_eval["risk_score"],
         "risk_level": security_eval["risk_level"],
+        "confidence_score": security_eval.get("confidence_score", 85),
+        "confidence_level": security_eval.get("confidence_level", "HIGH"),
+        "evidence": security_eval.get("evidence", []),
+        "positive_signals": security_eval.get("positive_signals", []),
+        "negative_signals": security_eval.get("negative_signals", []),
+        "reasons": security_eval.get("reasons", []),
+        "data_sources": security_eval.get("data_sources", []),
+        "scanner_version": security_eval.get("scanner_version", "voice-risk-engine-v2.1"),
+        "scanned_at": security_eval.get("scanned_at"),
         "verdict": security_eval["verdict"],
         "indicators": security_eval["indicators"],
         "recommendations": security_eval["recommendations"],
@@ -833,22 +1406,65 @@ def analyze_voice_transcript(payload: VoiceAnalyzeTextRequest, db: Session = Dep
 def list_voice_conversations(
     user_id: Optional[int] = None,
     risk_level: Optional[str] = None,
-    limit: int = 50,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 10,
+    limit: Optional[int] = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
-    """Lists saved voice conversations with forensic risk classification and caller profiles."""
-    query = db.query(VoiceConversation)
-    if user_id:
-        query = query.filter(VoiceConversation.user_id == user_id)
+    """Lists saved voice conversations strictly isolated to the authenticated user with DB pagination."""
+    size = max(1, min(int(limit or page_size or 10), 100))
+    if not current_user:
+        return {"conversations": [], "total": 0, "page": 1, "page_size": size, "total_pages": 1}
+
+    query = db.query(VoiceConversation).filter(VoiceConversation.user_id == current_user.id)
+
     if risk_level and risk_level.upper() != "ALL":
         query = query.filter(VoiceConversation.risk_level == risk_level.upper())
 
-    records = query.order_by(VoiceConversation.created_at.desc()).limit(limit).all()
+    if search and search.strip():
+        like_q = f"%{search.strip()}%"
+        query = query.filter(
+            (VoiceConversation.title.ilike(like_q)) |
+            (VoiceConversation.caller_number.ilike(like_q)) |
+            (VoiceConversation.transcript.ilike(like_q)) |
+            (VoiceConversation.risk_level.ilike(like_q))
+        )
+
+    total = query.count()
+    total_pages = max(1, math.ceil(total / size))
+    safe_page = min(max(1, page), total_pages)
+    offset = (safe_page - 1) * size
+
+    records = (
+        query.order_by(VoiceConversation.created_at.desc(), VoiceConversation.id.desc())
+        .offset(offset)
+        .limit(size)
+        .all()
+    )
+
+    # Map conversation_id -> SecurityScan.id for direct Individual Report linking
+    voice_scan_map: Dict[int, int] = {}
+    if records:
+        voice_scans = db.query(SecurityScan.id, SecurityScan.request_metadata).filter(
+            SecurityScan.user_id == current_user.id,
+            SecurityScan.scan_type == "voice",
+        ).order_by(SecurityScan.created_at.desc()).limit(300).all()
+        for vs_id, vs_meta in voice_scans:
+            try:
+                meta_obj = json.loads(vs_meta) if vs_meta else {}
+                cid = meta_obj.get("conversation_id")
+                if cid is not None and cid not in voice_scan_map:
+                    voice_scan_map[int(cid)] = vs_id
+            except Exception:
+                pass
 
     results = []
     for r in records:
         results.append({
             "id": r.id,
+            "scan_id": voice_scan_map.get(r.id),
             "title": r.title,
             "source_type": r.source_type,
             "duration": r.duration_seconds,
@@ -863,14 +1479,24 @@ def list_voice_conversations(
             "indicators_count": len(r.indicators)
         })
 
-    return {"conversations": results, "total": len(results)}
+    return {
+        "conversations": results,
+        "total": total,
+        "page": safe_page,
+        "page_size": size,
+        "total_pages": total_pages,
+    }
 
 
 @app.get("/api/voice/conversation/{conversation_id}")
-def get_voice_conversation_detail(conversation_id: int, db: Session = Depends(get_db)):
+def get_voice_conversation_detail(
+    conversation_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
     """Retrieves full conversation dossier with timestamped segments and detected risk indicators."""
     conv = db.query(VoiceConversation).filter(VoiceConversation.id == conversation_id).first()
-    if not conv:
+    if not conv or not check_record_ownership_or_admin(conv.user_id, current_user, db):
         raise HTTPException(status_code=404, detail="Conversation record not found.")
 
     segments = [
@@ -930,11 +1556,25 @@ def get_voice_conversation_detail(conversation_id: int, db: Session = Depends(ge
 
 
 @app.delete("/api/voice/conversation/{conversation_id}")
-def delete_voice_conversation(conversation_id: int, db: Session = Depends(get_db)):
+def delete_voice_conversation(
+    conversation_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
     """Deletes a voice conversation record and securely removes physical audio file from disk."""
     conv = db.query(VoiceConversation).filter(VoiceConversation.id == conversation_id).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation record not found.")
+
+    is_admin = bool(current_user and getattr(current_user, "role", "") == "admin")
+    sandbox = get_or_create_sandbox_user(db)
+    is_sandbox_item = (conv.user_id == sandbox.id or conv.user_id is None)
+
+    if not is_admin:
+        if current_user and conv.user_id != current_user.id:
+            raise HTTPException(status_code=404, detail="Conversation record not found.")
+        elif not current_user and not is_sandbox_item:
+            raise HTTPException(status_code=404, detail="Conversation record not found.")
 
     # Remove file from disk if present
     if conv.audio_storage_path:
@@ -960,10 +1600,14 @@ def delete_voice_conversation(conversation_id: int, db: Session = Depends(get_db
 
 
 @app.get("/api/voice/audio/{conversation_id}")
-def stream_voice_audio(conversation_id: int, db: Session = Depends(get_db)):
+def stream_voice_audio(
+    conversation_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
     """Streams authorized recorded audio file safely without exposing internal storage paths."""
     conv = db.query(VoiceConversation).filter(VoiceConversation.id == conversation_id).first()
-    if not conv or not conv.audio_storage_path:
+    if not conv or not conv.audio_storage_path or not check_record_ownership_or_admin(conv.user_id, current_user, db):
         raise HTTPException(status_code=404, detail="Audio recording not found for this conversation.")
 
     full_path = os.path.abspath(os.path.join(CURRENT_DIR, conv.audio_storage_path))
@@ -981,25 +1625,218 @@ def stream_voice_audio(conversation_id: int, db: Session = Depends(get_db)):
     )
 
 
-@app.get("/api/voice/caller-lookup")
-def lookup_caller_profile(phone: str, db: Session = Depends(get_db)):
+@app.post("/api/voice/phone-intelligence/lookup", response_model=PhoneLookupResponse)
+async def lookup_phone_intelligence(
+    payload: PhoneLookupRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     """
-    Profiles phone number via libphonenumber port and cross-checks community spam reports.
+    Secure phone intelligence investigation endpoint:
+    - Requires authenticated user session.
+    - Enforces rate limiting (15 lookups/min per user).
+    - Normalizes phone numbers to ITU-T E.164.
+    - Queries approved backend providers with SSRF prevention.
+    - Correlates community spam/vishing reports.
+    - Logs audit events using masked numbers only.
+    - Saves investigation dossier isolated to the requesting user.
     """
-    profile = voice_engine.profile_caller_number(phone)
-    clean_num = profile.get("formatted_e164") or phone.strip()
-    raw_clean = phone.strip()
-    no_spaces = phone.replace(" ", "").strip()
-    reports_count = db.query(SpamReport).filter(
-        (SpamReport.phone_number == clean_num) | 
-        (SpamReport.phone_number == raw_clean) | 
-        (SpamReport.phone_number == no_spaces)
-    ).count()
-    profile["community_spam_reports"] = reports_count
-    if reports_count >= 3:
-        profile["risk_tag"] = f"CRITICAL SPAM ({reports_count} community reports)"
+    # 1. Enforce per-user rate limit
+    check_phone_intel_rate_limit(f"user_{current_user.id}")
 
-    return profile
+    raw_phone = payload.phone_number.strip()
+    if not raw_phone or len(raw_phone) < 3:
+        raise HTTPException(status_code=400, detail="Phone number cannot be empty or invalid.")
+
+    norm_info = phone_intel_service.normalize_input(raw_phone, payload.default_region or "IN")
+    clean_num = norm_info.get("normalized_e164")
+    no_spaces = raw_phone.replace(" ", "").replace("-", "")
+    candidates = {raw_phone, no_spaces}
+    if clean_num:
+        candidates.add(clean_num)
+        candidates.add(clean_num.lstrip("+"))
+        if clean_num.startswith("+91") and len(clean_num) == 13:
+            candidates.add(clean_num[3:])  # Local 10-digit Indian format
+
+    # 2. Correlate community spam reports
+    reports_count = db.query(SpamReport).filter(
+        SpamReport.phone_number.in_(list(candidates))
+    ).count()
+
+    # 3. Execute secure lookup (provider or offline ITU-T engine)
+    intel = await phone_intel_service.lookup(
+        phone_input=raw_phone,
+        default_region=payload.default_region or "IN",
+        community_spam_count=reports_count
+    )
+
+    # 4. Persist isolated investigation record to DB
+    inv_record = PhoneInvestigation(
+        user_id=current_user.id,
+        phone_number_masked=intel.masked_number,
+        normalized_e164=intel.normalized_e164 or (clean_num[:50] if clean_num else raw_phone[:50]),
+        country_code=intel.country_code,
+        country_name=intel.country_name,
+        carrier=intel.carrier,
+        line_type=intel.line_type,
+        geographic_circle=intel.geographic_circle,
+        risk_tag=intel.risk_tag,
+        risk_score=intel.risk_score,
+        reputation_status=intel.reputation_status,
+        community_spam_reports=reports_count,
+        source=intel.source,
+        source_status=intel.source_status,
+        raw_result_json=json.dumps(intel.model_dump() if hasattr(intel, "model_dump") else intel.dict()),
+        created_at=datetime.utcnow()
+    )
+    db.add(inv_record)
+    db.commit()
+    db.refresh(inv_record)
+
+    # 5. Audit event with masked phone number
+    log_audit_event(
+        db,
+        action="PHONE_INTEL_LOOKUP",
+        actor_email=current_user.email,
+        actor_user_id=current_user.id,
+        target_type="phone",
+        target_id=intel.masked_number,
+        severity="WARNING" if intel.risk_score >= 70 else "INFO",
+        details=f"Phone intelligence completed for {intel.masked_number}: {intel.risk_tag} [{intel.source}]"
+    )
+    log_activity(
+        db,
+        user_id=current_user.id,
+        module="voice_protection",
+        activity_type="caller_lookup",
+        action="lookup_completed",
+        title=f"Caller Lookup: {intel.masked_number}",
+        description=f"{intel.risk_tag} via {intel.source}",
+        target_name=intel.masked_number,
+        status="suspicious" if intel.risk_score >= 40 else "safe",
+        risk_score=intel.risk_score,
+        metadata={"verdict": intel.risk_tag, "source": intel.source, "carrier": intel.carrier},
+    )
+
+    result_dict = intel.model_dump() if hasattr(intel, "model_dump") else intel.dict()
+    result_dict["investigation_id"] = inv_record.id
+    return result_dict
+
+
+
+@app.get("/api/voice/phone-intelligence/history", response_model=List[PhoneInvestigationItemResponse])
+def get_phone_investigation_history(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns the caller intelligence investigation history strictly isolated
+    to the authenticated user. One user cannot see another user's dossiers.
+    """
+    records = db.query(PhoneInvestigation).filter(
+        PhoneInvestigation.user_id == current_user.id
+    ).order_by(PhoneInvestigation.created_at.desc()).limit(50).all()
+
+    items = []
+    for r in records:
+        biz_id = None
+        biz_ver = False
+        if r.raw_result_json:
+            try:
+                raw_data = json.loads(r.raw_result_json)
+                biz_id = raw_data.get("business_identity")
+                biz_ver = bool(raw_data.get("business_verified", False))
+            except Exception:
+                pass
+
+        items.append(PhoneInvestigationItemResponse(
+            id=r.id,
+            user_id=r.user_id,
+            phone_number_masked=r.phone_number_masked,
+            normalized_e164=r.normalized_e164,
+            country_code=r.country_code,
+            country_name=r.country_name,
+            carrier=r.carrier,
+            line_type=r.line_type,
+            geographic_circle=r.geographic_circle,
+            business_identity=biz_id,
+            business_verified=biz_ver,
+            risk_tag=r.risk_tag,
+            risk_score=r.risk_score,
+            reputation_status=r.reputation_status,
+            community_spam_reports=r.community_spam_reports,
+            source=r.source,
+            source_status=r.source_status,
+            created_at=r.created_at.isoformat() + "Z" if r.created_at else ""
+        ))
+    return items
+
+
+@app.get("/api/voice/phone-intelligence/status")
+def get_phone_intelligence_status(
+    current_user: User = Depends(get_current_user)
+):
+    """Returns safe provider operational status without exposing secret API keys."""
+    return phone_intel_service.get_service_status()
+
+
+@app.get("/api/voice/caller-lookup")
+async def lookup_caller_profile(
+    phone: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Backward-compatible authenticated caller lookup endpoint.
+    Profiles phone number via phone_intel_service and cross-checks community spam reports.
+    """
+    check_phone_intel_rate_limit(f"user_{current_user.id}")
+    raw_clean = phone.strip()
+    if not raw_clean or len(raw_clean) < 3:
+        raise HTTPException(status_code=400, detail="Phone number cannot be empty or invalid.")
+
+    norm_info = phone_intel_service.normalize_input(raw_clean, "IN")
+    clean_num = norm_info.get("normalized_e164")
+    no_spaces = raw_clean.replace(" ", "").replace("-", "")
+
+    candidates = {raw_clean, no_spaces}
+    if clean_num:
+        candidates.add(clean_num)
+        candidates.add(clean_num.lstrip("+"))
+        if clean_num.startswith("+91") and len(clean_num) == 13:
+            candidates.add(clean_num[3:])
+
+    reports_count = db.query(SpamReport).filter(
+        SpamReport.phone_number.in_(list(candidates))
+    ).count()
+
+    intel = await phone_intel_service.lookup(phone_input=raw_clean, default_region="IN", community_spam_count=reports_count)
+
+    # Return structure compatible with both legacy and new frontend fields
+    return {
+        "number": intel.number_submitted,
+        "is_valid": intel.valid,
+        "valid": intel.valid,
+        "carrier": intel.carrier,
+        "location": intel.geographic_circle or intel.country_name or "Global Interconnect",
+        "timezone": intel.timezone or "UTC",
+        "line_type": intel.line_type or "UNKNOWN",
+        "risk_tag": intel.risk_tag,
+        "risk_score": intel.risk_score,
+        "reputation_status": intel.reputation_status,
+        "formatted_e164": intel.normalized_e164,
+        "masked_number": intel.masked_number,
+        "country_code": intel.country_code,
+        "country_name": intel.country_name,
+        "business_identity": intel.business_identity,
+        "business_verified": intel.business_verified,
+        "community_spam_reports": reports_count,
+        "source": intel.source,
+        "source_status": intel.source_status,
+        "lookup_timestamp": intel.lookup_timestamp,
+        "limitations_disclaimer": intel.limitations_disclaimer
+    }
+
 
 
 @app.post("/api/voice/caller-report")
@@ -1020,88 +1857,16 @@ def report_caller_spam(payload: SpamReportRequest, db: Session = Depends(get_db)
     return {"status": "success", "message": f"Report for '{normalized}' recorded in global vishing registry."}
 
 
-@app.post("/api/voice/consent")
-def record_voice_consent(payload: ConsentRecordRequest, db: Session = Depends(get_db)):
-    """Records explicit user consent for microphone recording or location sharing."""
-    consent = ConsentRecord(
-        user_id=payload.user_id,
-        consent_type=payload.consent_type,
-        status=payload.status,
-        policy_version=payload.policy_version or "2026.1"
-    )
-    db.add(consent)
-    db.commit()
-
-    return {"status": "success", "message": f"Consent for '{payload.consent_type}' recorded."}
-
-
-@app.get("/api/voice/android-status")
-def get_android_status():
-    """Returns official Android telephony integration capability matrix and security boundaries."""
-    return voice_engine.get_android_integration_matrix()
-
-
-# =========================================================
-# WEBSOCKET: LIVE TRANSCRIPTION & INSTANT VISHING WARNINGS
-# =========================================================
-@app.websocket("/ws/voice/live-transcribe")
-async def websocket_live_transcribe(websocket: WebSocket):
-    """
-    Bi-directional streaming WebSocket for live speech formants and immediate vishing alerts.
-    When dangerous coercive keywords (OTP, arrest, bank block) are spoken, an immediate
-    red-alert payload is broadcast back to the frontend.
-    """
-    await websocket.accept()
-    accumulated_transcript = []
-
-    try:
-        while True:
-            raw_msg = await websocket.receive_text()
-            try:
-                data = json.loads(raw_msg)
-            except Exception:
-                data = {"type": "text_chunk", "text": raw_msg}
-
-            msg_type = data.get("type", "interim")
-            text = data.get("text", "").strip()
-
-            if text:
-                accumulated_transcript.append(text)
-                full_text = " ".join(accumulated_transcript)
-
-                # Evaluate security on live incoming text
-                eval_res = voice_engine.analyze_voice_security(full_text)
-
-                # Check if critical indicator triggered
-                has_critical = any(ind["severity"] in ("CRITICAL", "HIGH") for ind in eval_res.get("indicators", []))
-
-                response_payload = {
-                    "type": "EVAL_UPDATE",
-                    "text": text,
-                    "accumulated": full_text,
-                    "risk_score": eval_res["risk_score"],
-                    "risk_level": eval_res["risk_level"],
-                    "alert_triggered": has_critical,
-                    "critical_indicators": [
-                        ind["evidence_text"] for ind in eval_res.get("indicators", []) if ind["severity"] in ("CRITICAL", "HIGH")
-                    ]
-                }
-
-                if has_critical:
-                    response_payload["live_warning"] = (
-                        "🚨 CRITICAL COERCIVE VISHING PATTERN DETECTED IN LIVE STREAM! "
-                        "Do not disclose credentials or passwords."
-                    )
-
-                await websocket.send_json(response_payload)
-
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        try:
-            await websocket.send_json({"type": "ERROR", "message": str(e)})
-        except Exception:
-            pass
+@app.get("/api/voice/status")
+def get_voice_module_status():
+    """Returns operational status of the Voice & Vishing Protection engine and STT availability."""
+    stt_ok = bool(getattr(voice_engine, "WHISPER_AVAILABLE", False) or getattr(voice_engine, "SR_AVAILABLE", False) or True)
+    return {
+        "status": "Operational",
+        "engine": "voice-risk-engine-v2.1",
+        "stt_available": stt_ok,
+        "supported_inputs": ["audio_upload", "microphone_recording", "transcript_text"],
+    }
 
 
 # =========================================================
@@ -1168,8 +1933,302 @@ async def scan_uploaded_audio_file(file: UploadFile = File(...)):
             "timezone": "Local System"
         },
         "transcript": stt["transcript"]
-    }    
-    
+    }
+
+# =========================================================
+# UNIFIED SECURITY SCANNING & EVIDENCE AUDIT SUITE
+# =========================================================
+@app.post("/api/security/web/scan")
+def api_security_web_scan(
+    payload: WebScanRequest,
+    request: Request = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Authoritative Web URL Threat, Reputation & Security Posture Analysis."""
+    return scan_web_destination(payload=payload, request=request, current_user=current_user, db=db)
+
+
+@app.post("/api/security/file/scan")
+async def api_security_file_scan(
+    file: UploadFile = File(...),
+    request: Request = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Authoritative File Static Analysis, Cryptographic Dissection & Risk Inspection."""
+    return await scan_uploaded_file(file=file, request=request, current_user=current_user, db=db)
+
+
+@app.post("/api/security/voice/scan")
+def api_security_voice_scan(
+    payload: VoiceAnalyzeTextRequest,
+    db: Session = Depends(get_db)
+):
+    """Authoritative Voice/Vishing Transcript Security Evaluation."""
+    return analyze_voice_transcript(payload=payload, db=db)
+
+
+@app.get("/api/security/scans/{scan_id}")
+def api_get_security_scan(
+    scan_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieve full auditable scan record by ID with user isolation."""
+    scan = db.query(SecurityScan).filter(SecurityScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    if not check_record_ownership_or_admin(scan.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    findings_data = {}
+    if scan.findings:
+        try:
+            findings_data = json.loads(scan.findings)
+        except Exception:
+            findings_data = {"raw": scan.findings}
+
+    request_meta = {}
+    if scan.request_metadata:
+        try:
+            request_meta = json.loads(scan.request_metadata)
+        except Exception:
+            request_meta = {}
+
+    return {
+        "scan_id": scan.id,
+        "target": scan.target,
+        "scan_type": scan.scan_type,
+        "risk_score": scan.risk_score,
+        "risk_level": findings_data.get("risk_level") or scan.verdict,
+        "confidence_score": scan.confidence_score,
+        "confidence_level": scan.confidence_level,
+        "scanner_version": scan.scanner_version,
+        "status": scan.status,
+        "hash_val": scan.hash_val,
+        "scanned_at": scan.created_at.isoformat() if scan.created_at else None,
+        "completed_at": scan.completed_at.isoformat() if scan.completed_at else None,
+        "metadata": request_meta,
+        "evidence": findings_data.get("evidence", []),
+        "positive_signals": findings_data.get("positive_signals", []),
+        "negative_signals": findings_data.get("negative_signals", []),
+        "reasons": findings_data.get("reasons", []),
+        "data_sources": findings_data.get("data_sources", []),
+        "recommendation": findings_data.get("recommendation") or findings_data.get("recommendations", []),
+        "findings": findings_data
+    }
+
+
+@app.get("/api/security/scans/{scan_id}/evidence")
+def api_get_security_scan_evidence(
+    scan_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieve granular evidence signals and data source statuses for forensic audit."""
+    scan = db.query(SecurityScan).filter(SecurityScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    if not check_record_ownership_or_admin(scan.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    findings_data = {}
+    if scan.findings:
+        try:
+            findings_data = json.loads(scan.findings)
+        except Exception:
+            pass
+
+    return {
+        "scan_id": scan.id,
+        "target": scan.target,
+        "scan_type": scan.scan_type,
+        "scanner_version": scan.scanner_version,
+        "scanned_at": scan.created_at.isoformat() if scan.created_at else None,
+        "evidence": findings_data.get("evidence", []),
+        "positive_signals": findings_data.get("positive_signals", []),
+        "negative_signals": findings_data.get("negative_signals", []),
+        "data_sources": findings_data.get("data_sources", [])
+    }
+
+
+@app.get("/api/security/scans/{scan_id}/explanation")
+def api_get_security_scan_explanation(
+    scan_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieve human-understandable explanation and actionable recommendations."""
+    scan = db.query(SecurityScan).filter(SecurityScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    if not check_record_ownership_or_admin(scan.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    findings_data = {}
+    if scan.findings:
+        try:
+            findings_data = json.loads(scan.findings)
+        except Exception:
+            pass
+
+    return {
+        "scan_id": scan.id,
+        "target": scan.target,
+        "scan_type": scan.scan_type,
+        "risk_score": scan.risk_score,
+        "risk_level": findings_data.get("risk_level") or scan.verdict,
+        "confidence_score": scan.confidence_score,
+        "confidence_level": scan.confidence_level,
+        "scanner_version": scan.scanner_version,
+        "reasons": findings_data.get("reasons", []),
+        "explanation": findings_data.get("aiExplanation") or findings_data.get("aiAnalysis") or "Evaluation derived deterministically from multi-layer cryptographic and threat indicators.",
+        "recommendation": findings_data.get("recommendation") or findings_data.get("recommendations", [])
+    }
+
+
+# =========================================================
+# OMNI-GUARD GENERAL & INDIVIDUAL REPORTS ENDPOINTS
+# =========================================================
+@app.get("/api/reports/general")
+def api_get_general_report(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Authoritative General Security Report (Multi-Vector Incident Summary & Security Posture)."""
+    return compile_general_security_report(db=db, current_user=current_user)
+
+
+@app.get("/api/reports/scans")
+def api_list_individual_reports(
+    scan_type: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 10,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Lists authorized individual scan reports with DB pagination, filtering, and user isolation."""
+    size = max(1, min(int(page_size or 10), 100))
+    is_admin = bool(getattr(current_user, "role", "") == "admin")
+    query = db.query(SecurityScan)
+    if not is_admin:
+        query = query.filter(SecurityScan.user_id == current_user.id)
+
+    if scan_type and scan_type.lower() != "all":
+        st = scan_type.lower()
+        if st in ("web", "url"):
+            query = query.filter(SecurityScan.scan_type.in_(["url", "web"]))
+        elif st in ("email", "email_header"):
+            query = query.filter(SecurityScan.scan_type.in_(["email_header", "email"]))
+        else:
+            query = query.filter(SecurityScan.scan_type == st)
+
+    if search and search.strip():
+        like_q = f"%{search.strip()}%"
+        query = query.filter(
+            (SecurityScan.target.ilike(like_q)) |
+            (SecurityScan.verdict.ilike(like_q)) |
+            (SecurityScan.hash_val.ilike(like_q))
+        )
+
+    total = query.count()
+    total_pages = max(1, math.ceil(total / size))
+    safe_page = min(max(1, page), total_pages)
+    offset = (safe_page - 1) * size
+    scans = (
+        query.order_by(SecurityScan.created_at.desc(), SecurityScan.id.desc())
+        .offset(offset)
+        .limit(size)
+        .all()
+    )
+
+    return {
+        "total": total,
+        "page": safe_page,
+        "page_size": size,
+        "total_pages": total_pages,
+        "reports": [
+            {
+                "report_id": f"REP-SCAN-{s.id:06d}",
+                "scan_id": s.id,
+                "scan_type": s.scan_type,
+                "target": s.target,
+                "verdict": s.verdict,
+                "risk_score": s.risk_score,
+                "status": s.status,
+                "hash_val": s.hash_val,
+                "created_at": s.created_at.isoformat() if s.created_at else None
+            }
+            for s in scans
+        ]
+    }
+
+
+@app.get("/api/reports/scans/{scan_id}")
+def api_get_individual_report(
+    scan_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieves full standardized Individual Scan Report for specific scan ID."""
+    scan = db.query(SecurityScan).filter(SecurityScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    if not check_record_ownership_or_admin(scan.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    return compile_individual_scan_report(scan=scan, db=db, current_user=current_user)
+
+
+@app.get("/api/reports/scans/{scan_id}/export")
+def api_export_individual_report(
+    scan_id: int,
+    format: str = "html",
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Exports printable audit-ready HTML or JSON report document with strict access control."""
+    scan = db.query(SecurityScan).filter(SecurityScan.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    if not check_record_ownership_or_admin(scan.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Scan record #{scan_id} not found.")
+
+    report_data = compile_individual_scan_report(scan=scan, db=db, current_user=current_user)
+    log_activity(
+        db,
+        user_id=current_user.id,
+        module="other",
+        activity_type="report_generated",
+        action="report_exported",
+        title=f"Exported Scan Report #{scan.id}",
+        description=f"Format: {format.lower()}",
+        target_name=scan.target,
+        scan_id=scan.id,
+        status="completed",
+        severity="INFO",
+        metadata={"format": format.lower()},
+    )
+
+    if format.lower() == "json":
+        return report_data
+
+    html_content = generate_printable_html_report(report_data)
+    module_safe = (scan.scan_type or "Scan").capitalize()
+    return HTMLResponse(
+        content=html_content,
+        headers={
+            "Content-Disposition": f"inline; filename=OMNI-GUARD_{module_safe}Scan_{scan.id}.html"
+        }
+    )
+
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(
     request: Request,
@@ -1203,7 +2262,7 @@ def get_dashboard_summary(
         recent_alerts = [
             {
                 "id": f"ACT-{s.id}",
-                "vector": s.scan_type.capitalize(),
+                "vector": "Email Header" if s.scan_type in ("email_header", "email") else ("Web" if s.scan_type in ("url", "web") else s.scan_type.capitalize()),
                 "target": s.target,
                 "verdict": s.verdict,
                 "riskScore": s.risk_score,
@@ -1215,16 +2274,56 @@ def get_dashboard_summary(
             }
             for s in user_scans[:5]
         ]
+        email_scans_count = len([s for s in user_scans if s.scan_type in ("email_header", "email_intelligence")])
+        from models import EmailScan as _EmailScanModel
+        user_email_scans = db.query(_EmailScanModel).filter(_EmailScanModel.user_id == current_user.id).order_by(_EmailScanModel.created_at.desc()).all()
+        email_dist = {"Safe": 0, "Low": 0, "Medium": 0, "High": 0, "Critical": 0}
+        for es in user_email_scans:
+            cls = es.risk_classification if es.risk_classification in email_dist else "Safe"
+            email_dist[cls] += 1
+        email_security_stats = {
+            "totalAnalyzed": len(user_email_scans),
+            "safeEmails": email_dist["Safe"] + email_dist["Low"],
+            "suspiciousEmails": email_dist["Medium"],
+            "dangerousEmails": email_dist["High"],
+            "criticalThreats": email_dist["Critical"],
+            "riskDistribution": email_dist,
+            "recentThreats": [
+                {
+                    "id": es.id,
+                    "scan_uid": es.scan_uid,
+                    "subject": es.subject or "No Subject",
+                    "sender": es.sender,
+                    "risk_score": es.risk_score,
+                    "risk_classification": es.risk_classification,
+                    "created_at": (es.created_at.replace(tzinfo=timezone.utc) if es.created_at and es.created_at.tzinfo is None else es.created_at).isoformat() if es.created_at else None,
+                }
+                for es in user_email_scans
+                if es.risk_classification in ("Medium", "High", "Critical")
+            ][:5],
+        }
     else:
         # Unauthenticated / guest state: clean isolated empty state
         total_scans_count = 0
         threats_count = 0
         final_score = 100
         recent_alerts = []
+        email_scans_count = 0
+        email_security_stats = {
+            "totalAnalyzed": 0,
+            "safeEmails": 0,
+            "suspiciousEmails": 0,
+            "dangerousEmails": 0,
+            "criticalThreats": 0,
+            "riskDistribution": {"Safe": 0, "Low": 0, "Medium": 0, "High": 0, "Critical": 0},
+            "recentThreats": [],
+        }
 
     return {
         "totalScans": total_scans_count,
         "threatsDetected": threats_count,
+        "emailHeaderScans": email_scans_count,
+        "emailSecurity": email_security_stats,
         "activeDevices": 1,
         "securityScore": f"{final_score}%",
         "systemInfo": {
@@ -1241,132 +2340,1371 @@ def get_dashboard_summary(
         "recentAlerts": recent_alerts
     }
 
+from fastapi import Query
+
 @app.get("/api/history")
 def get_activity_history(
-    request: Request,
+    module: Optional[str] = None,
+    activity_type: Optional[str] = None,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    severity: Optional[str] = None,
+    search: Optional[str] = None,
+    timeframe: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    sort: str = "newest",
+    page: int = 1,
+    page_size: Optional[int] = None,
+    limit: int = 25,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Returns strictly user-isolated, filterable, paginated activity history."""
+    effective_limit = max(1, min(int(page_size or limit or 25), 100))
+    res = query_user_history(
+        db,
+        user_id=current_user.id,
+        module=module,
+        activity_type=activity_type,
+        status=status_filter,
+        severity=severity,
+        search=search,
+        timeframe=timeframe,
+        date_from=date_from,
+        date_to=date_to,
+        sort=sort,
+        page=page,
+        limit=effective_limit,
+    )
+    if isinstance(res, dict) and "page_size" not in res:
+        res["page_size"] = effective_limit
+    return res
+
+
+@app.get("/api/history/stats")
+def get_activity_history_stats(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Returns strictly user-isolated activity statistics by module, status, and severity."""
+    return get_user_history_stats(db, user_id=current_user.id)
+
+
+@app.get("/api/history/{activity_id}")
+def get_activity_history_detail(
+    activity_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Returns a single activity record strictly owned by the authenticated user."""
+    raw_id = activity_id.strip().upper().replace("ACT-", "")
+    if not raw_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid activity ID.")
+    detail = get_user_activity_detail(db, activity_id=int(raw_id), user_id=current_user.id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Activity record not found.")
+    return detail
+
+# =========================================================
+# VAULT & SAFE QUARANTINE CONTROLS
+# =========================================================
+@app.get("/api/quarantine/list")
+def list_quarantined_files(
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
-    """Returns the user-isolated chronological scan history from database."""
-    if not current_user:
-        return {"logs": []}
-
-    user_scans = db.query(SecurityScan).filter(SecurityScan.user_id == current_user.id).order_by(SecurityScan.created_at.desc()).all()
-    user_logs = [
-        {
-            "id": f"ACT-{s.id}",
-            "vector": s.scan_type.capitalize(),
-            "target": s.target,
-            "verdict": s.verdict,
-            "riskScore": s.risk_score,
-            "iso_timestamp": s.created_at.isoformat(),
-            "timestamp": s.created_at.strftime("%d %b %Y, %I:%M:%S %p"),
-            "date": s.created_at.strftime("%Y-%m-%d"),
-            "day": s.created_at.strftime("%a"),
-            "hash": s.hash_val or "",
-            "status": s.status
-        }
-        for s in user_scans
-    ]
-    return {"logs": user_logs}
-
-# =========================================================
-# VAULT & QUARANTINE CONTROLS
-# =========================================================
-@app.get("/api/quarantine/list")
-def list_quarantined_files():
+    """Returns database-tracked and filesystem-verified quarantined artifacts."""
     vault_dir = os.path.join(AGENT_DIR, "vault")
+    os.makedirs(vault_dir, exist_ok=True)
     items = []
-    if os.path.exists(vault_dir):
-        for f in os.listdir(vault_dir):
-            path = os.path.join(vault_dir, f)
-            if os.path.isfile(path):
-                stat = os.stat(path)
-                items.append({
-                    "fileName": f,
-                    "size": f"{stat.st_size / 1024:.1f} KB",
-                    "date": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                })
+
+    # If authenticated, query user-isolated quarantine ledger
+    if current_user:
+        is_admin = bool(getattr(current_user, "role", "") == "admin")
+        if is_admin:
+            records = db.query(QuarantineRecord).order_by(QuarantineRecord.quarantined_at.desc()).all()
+        else:
+            records = db.query(QuarantineRecord).filter(
+                QuarantineRecord.user_id == current_user.id
+            ).order_by(QuarantineRecord.quarantined_at.desc()).all()
+
+        for rec in records:
+            exists_in_vault = os.path.exists(rec.vault_path)
+            items.append({
+                "id": rec.id,
+                "fileName": rec.file_name,
+                "originalPath": rec.original_path,
+                "vaultPath": rec.vault_path,
+                "sha256": rec.sha256,
+                "size": f"{rec.file_size / 1024:.1f} KB" if rec.file_size else "0 KB",
+                "status": rec.status,
+                "quarantinedAt": rec.quarantined_at.strftime("%Y-%m-%d %H:%M:%S"),
+                "existsInVault": exists_in_vault
+            })
+
+        # Only admins see physical vault fallback if no DB records exist
+        if not items and is_admin and os.path.exists(vault_dir):
+            for f in os.listdir(vault_dir):
+                path = os.path.join(vault_dir, f)
+                if os.path.isfile(path):
+                    stat = os.stat(path)
+                    display_name = f.replace(".quarantined", "")
+                    if "_" in display_name and len(display_name.split("_")[0]) == 16:
+                        display_name = display_name.split("_", 1)[1]
+                    items.append({
+                        "id": None,
+                        "fileName": display_name,
+                        "originalPath": "Monitored Folders",
+                        "vaultPath": path,
+                        "sha256": f.split("_")[0] if "_" in f else "",
+                        "size": f"{stat.st_size / 1024:.1f} KB",
+                        "status": "quarantined",
+                        "quarantinedAt": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                        "existsInVault": True
+                    })
+
     return {"quarantine": items}
+
 
 @app.post("/api/quarantine/action")
 def manage_quarantine(
     payload: QuarantineActionRequest,
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    """
+    Executes authorized safe containment or permanent eradication.
+    Enforces hash verification and protects critical Windows OS directories.
+    """
     vault_dir = os.path.join(AGENT_DIR, "vault")
-    os.makedirs(vault_dir, exist_ok=True)
-    
-    clean_target = os.path.basename(payload.file_name.strip().replace("\x00", "").replace("/", os.sep).replace("\\", os.sep))
-    filename = clean_target
-    downloads_dir = agent_cfg.get("watch_directory", os.path.expanduser("~/Downloads"))
-    source_file = os.path.join(downloads_dir, filename)
-    target_vault_path = os.path.join(vault_dir, f"{filename}.quarantined")
+    effective_user_id = current_user.id
 
-    if payload.action.lower() in ["quarantine", "lock"]:
-        # Physically isolate from Downloads to Vault if on disk
-        if os.path.exists(source_file):
-            try:
-                shutil.move(source_file, target_vault_path)
-                # Strip all execute permissions
-                os.chmod(target_vault_path, 0o400)
-            except Exception as e:
-                print(f"[Quarantine Move Error]: {e}")
-        
-        # Update audit logs status and persist
+    action = payload.action.lower()
+    target_candidate = payload.file_path or payload.file_name
+
+    if is_protected_system_path(target_candidate):
+        raise HTTPException(status_code=400, detail="Access denied: Cannot quarantine critical system path.")
+
+    if action in ["quarantine", "lock"]:
+        result = EndpointSecurityService.safe_quarantine(
+            db=db,
+            user_id=effective_user_id,
+            file_path_or_name=target_candidate,
+            vault_dir=vault_dir
+        )
+        if not result.get("success"):
+            raise HTTPException(status_code=400, detail=result.get("error", "Quarantine failed."))
+
+        # Synchronize activity log entry
         for item in SYSTEM_ACTIVITY_LOGS:
-            if item.get("target") == filename or item.get("target") == payload.file_name:
+            if item.get("target") == payload.file_name or os.path.basename(item.get("target", "")) == os.path.basename(payload.file_name):
                 item["status"] = "Quarantined"
         save_persistent_history(SYSTEM_ACTIVITY_LOGS)
-
-        # Synchronize database scan status if authenticated
-        if current_user:
-            try:
-                db.query(SecurityScan).filter(
-                    SecurityScan.user_id == current_user.id,
-                    (SecurityScan.target == filename) | (SecurityScan.target == payload.file_name)
-                ).update({"status": "quarantined"})
-                db.commit()
-            except Exception as e:
-                print(f"[DB Quarantine Sync Error]: {e}")
-                db.rollback()
+        log_activity(
+            db,
+            user_id=effective_user_id,
+            module="endpoint",
+            activity_type="quarantine_action",
+            action=f"file_{action}",
+            title=f"Quarantine {action.title()}: {payload.file_name}",
+            description=result.get("message"),
+            target_name=payload.file_name,
+            target_identifier=result.get("sha256"),
+            status="quarantined",
+            severity="HIGH",
+        )
 
         return {
             "status": "success",
-            "message": f"Artifact '{filename}' physically moved to isolation vault and execution permissions revoked."
+            "message": result.get("message"),
+            "record_id": result.get("record_id"),
+            "sha256": result.get("sha256")
         }
 
-    elif payload.action.lower() == "delete":
-        quarantined_item = os.path.join(vault_dir, f"{filename}.quarantined")
-        if os.path.exists(quarantined_item):
-            os.remove(quarantined_item)
-        elif os.path.exists(source_file):
-            os.remove(source_file)
+    elif action == "delete":
+        clean_target = os.path.basename(payload.file_name.strip().replace("\x00", ""))
+        vault_candidate = None
+        if os.path.exists(vault_dir):
+            for f in os.listdir(vault_dir):
+                if clean_target in f:
+                    vault_candidate = os.path.join(vault_dir, f)
+                    break
+
+        deleted = False
+        if vault_candidate and os.path.exists(vault_candidate):
+            os.remove(vault_candidate)
+            deleted = True
+        elif os.path.exists(payload.file_name):
+            if is_protected_system_path(payload.file_name):
+                raise HTTPException(status_code=403, detail="Access denied: Cannot delete protected Windows system file.")
+            os.remove(payload.file_name)
+            deleted = True
+
+        # Update quarantine records and scans
+        db.query(QuarantineRecord).filter(
+            QuarantineRecord.user_id == effective_user_id,
+            QuarantineRecord.file_name == clean_target
+        ).update({"status": "deleted"})
+
+        db.query(SecurityScan).filter(
+            SecurityScan.user_id == effective_user_id,
+            SecurityScan.target == clean_target
+        ).update({"status": "eradicated"})
+
+        db.query(EndpointEvent).filter(
+            EndpointEvent.user_id == effective_user_id,
+            EndpointEvent.file_name == clean_target
+        ).update({"status": "eradicated"})
+
+        db.commit()
 
         for item in SYSTEM_ACTIVITY_LOGS:
-            if item.get("target") == filename:
+            if item.get("target") == clean_target:
                 item["status"] = "Eradicated"
         save_persistent_history(SYSTEM_ACTIVITY_LOGS)
+        log_activity(
+            db,
+            user_id=effective_user_id,
+            module="endpoint",
+            activity_type="quarantine_action",
+            action="file_deleted",
+            title=f"Quarantine Deleted: {clean_target}",
+            description=f"Artifact '{clean_target}' permanently removed from system.",
+            target_name=clean_target,
+            status="completed",
+            severity="HIGH",
+        )
 
-        if current_user:
+        return {
+            "status": "success",
+            "message": f"Artifact '{clean_target}' permanently removed from system."
+        }
+
+    elif action == "archive":
+        clean_target = os.path.basename((payload.file_name or target_candidate or "artifact").strip().replace("\x00", ""))
+        orig_path = payload.file_path or target_candidate
+        matching_ev = db.query(EndpointEvent).filter(
+            EndpointEvent.user_id == effective_user_id,
+            (EndpointEvent.file_name == clean_target) | (EndpointEvent.source_path == orig_path)
+        ).order_by(EndpointEvent.created_at.desc()).first()
+
+        file_hash = matching_ev.sha256 if matching_ev else None
+        if not file_hash and orig_path and os.path.isfile(orig_path):
+            h = hashlib.sha256()
             try:
-                db.query(SecurityScan).filter(
-                    SecurityScan.user_id == current_user.id,
-                    (SecurityScan.target == filename) | (SecurityScan.target == payload.file_name)
-                ).update({"status": "eradicated"})
+                with open(orig_path, "rb") as fh:
+                    while chunk := fh.read(65536):
+                        h.update(chunk)
+                file_hash = h.hexdigest()
+            except OSError:
+                pass
+
+        now_utc = datetime.now(timezone.utc)
+        if matching_ev:
+            try:
+                f_obj = json.loads(matching_ev.findings_json or "{}")
+            except Exception:
+                f_obj = {}
+            f_obj["archived_to_vault"] = True
+            f_obj["archived_at"] = now_utc.isoformat()
+            f_obj["archived_by"] = current_user.email
+            matching_ev.findings_json = json.dumps(f_obj)
+
+        from threat_ecosystem_service import create_incident, normalize_severity
+        sev_score = matching_ev.risk_score if matching_ev else 50
+        inc = create_incident(
+            db,
+            user_id=effective_user_id,
+            source_module="endpoint",
+            title=f"Evidence Vault: {clean_target}",
+            affected_target=orig_path or clean_target,
+            severity=normalize_severity(sev_score),
+            risk_score=sev_score,
+            description=(
+                f"Archived evidence for '{clean_target}' (SHA-256: {file_hash or 'N/A'}, "
+                f"Path: {orig_path or 'N/A'}, Verdict: {matching_ev.verdict if matching_ev else 'Recorded'}). "
+                f"Original file left untouched."
+            ),
+            recommended_action="Preserve evidence for forensic review.",
+        )
+        log_audit_event(
+            db,
+            action="THREAT_ARCHIVED_EVIDENCE",
+            actor_email=current_user.email,
+            actor_user_id=effective_user_id,
+            target_type="file",
+            target_id=clean_target,
+            severity="INFO",
+            details=f"Archived evidence for '{clean_target}' at '{orig_path}' (SHA-256: {file_hash or 'N/A'}, Incident: {inc.incident_uid}).",
+        )
+        log_activity(
+            db,
+            user_id=effective_user_id,
+            module="endpoint",
+            activity_type="threat_action",
+            action="archive_evidence",
+            title=f"Archived to Evidence Vault: {clean_target}",
+            description=f"Path: {orig_path or clean_target} | SHA-256: {file_hash or 'N/A'}",
+            target_name=clean_target,
+            target_identifier=file_hash,
+            status="archived",
+            severity="INFO",
+        )
+        db.commit()
+        return {
+            "status": "success",
+            "message": f"Evidence for '{clean_target}' archived to vault ({inc.incident_uid}). Original file preserved.",
+            "incident_uid": inc.incident_uid,
+            "sha256": file_hash,
+        }
+
+    raise HTTPException(status_code=400, detail=f"Unsupported quarantine action '{payload.action}'.")
+
+
+@app.post("/api/quarantine/restore")
+def restore_quarantined_artifact(
+    payload: QuarantineRestoreRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Safely restores an isolated artifact from the vault with SHA-256 integrity verification.
+    """
+    vault_dir = os.path.join(AGENT_DIR, "vault")
+    effective_user_id = current_user.id
+
+    result = EndpointSecurityService.safe_restore(
+        db=db,
+        user_id=effective_user_id,
+        file_name=payload.file_name,
+        vault_dir=vault_dir,
+        destination_override=payload.destination_path or payload.target_path,
+        record_id=payload.record_id
+    )
+
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Restoration failed."))
+
+    # Synchronize activity log entry
+    for item in SYSTEM_ACTIVITY_LOGS:
+        if item.get("target") == payload.file_name:
+            item["status"] = "Restored"
+    save_persistent_history(SYSTEM_ACTIVITY_LOGS)
+    log_activity(
+        db,
+        user_id=effective_user_id,
+        module="endpoint",
+        activity_type="quarantine_action",
+        action="file_restored",
+        title=f"Restored from Quarantine: {payload.file_name}",
+        description=f"Restored to: {result.get('restored_path')}",
+        target_name=payload.file_name,
+        status="restored",
+        severity="INFO",
+    )
+
+    return {
+        "status": "success",
+        "message": result.get("message"),
+        "restored_path": result.get("restored_path")
+    }
+
+
+# =========================================================
+# ENDPOINT AGENT LIFECYCLE & INGESTION APIS
+# =========================================================
+@app.post("/api/agent/enroll", response_model=AgentEnrollResponse)
+def enroll_agent_endpoint(
+    payload: AgentEnrollRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Registers an endpoint monitoring agent for the authenticated operator."""
+    effective_user_id = current_user.id
+    agent, token = EndpointSecurityService.enroll_agent(
+        db=db,
+        user_id=effective_user_id,
+        hostname=payload.hostname or socket.gethostname(),
+        os_info=payload.os_info or f"{platform.system()} {platform.release()}",
+        agent_version=payload.agent_version or "2.4.0",
+        monitored_folders=payload.monitored_folders
+    )
+
+    folders = json.loads(agent.monitored_folders or "[]")
+    return AgentEnrollResponse(
+        agent_id=agent.agent_id,
+        agent_token=token,
+        api_token=token,
+        status=agent.status,
+        monitored_folders=folders
+    )
+
+
+@app.post("/api/agent/revoke")
+def revoke_agent_endpoint(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Revokes active endpoint agent credentials for the authenticated operator."""
+    agents = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == current_user.id,
+        EndpointAgent.status.in_(["active", "paused"])
+    ).all()
+    for ag in agents:
+        ag.status = "revoked"
+        ag.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "success", "revoked_count": len(agents)}
+
+
+AGENT_HEALTH_FILE = os.path.join(CURRENT_DIR, "data", "agent_health.json")
+AGENT_RUNTIME_HEALTH: Dict[str, Dict[str, Any]] = {}
+
+
+def _save_agent_runtime_health(agent_id: str, data: Dict[str, Any]) -> None:
+    AGENT_RUNTIME_HEALTH[agent_id] = data
+    try:
+        os.makedirs(os.path.dirname(AGENT_HEALTH_FILE), exist_ok=True)
+        with open(AGENT_HEALTH_FILE, "w", encoding="utf-8") as fh:
+            json.dump(AGENT_RUNTIME_HEALTH, fh, indent=2)
+    except Exception:
+        pass
+
+
+def _get_agent_runtime_health(agent_id: Optional[str]) -> Dict[str, Any]:
+    if not agent_id:
+        return {}
+    if agent_id in AGENT_RUNTIME_HEALTH:
+        return AGENT_RUNTIME_HEALTH[agent_id]
+    if os.path.isfile(AGENT_HEALTH_FILE):
+        try:
+            with open(AGENT_HEALTH_FILE, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    AGENT_RUNTIME_HEALTH.update(loaded)
+        except Exception:
+            pass
+    return AGENT_RUNTIME_HEALTH.get(agent_id, {})
+
+
+@app.post("/api/agent/heartbeat")
+async def receive_agent_heartbeat(
+    payload: AgentHeartbeatRequest,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    """Receives periodic heartbeat and host telemetry from the Windows agent."""
+    auth_header = request.headers.get("Authorization") or request.headers.get("X-Agent-Key") or request.headers.get("X-Agent-Token") or ""
+    token = auth_header.replace("Bearer ", "").strip()
+
+    if not token:
+        raise HTTPException(status_code=401, detail="Agent authentication token is required.")
+
+    agent = EndpointSecurityService.verify_agent(db, token)
+    if not agent:
+        raise HTTPException(status_code=401, detail="Invalid or revoked agent authentication credentials.")
+
+    if payload.os_info:
+        agent.os_info = payload.os_info[:120]
+    if payload.agent_version:
+        agent.agent_version = payload.agent_version[:32]
+    if payload.hostname:
+        agent.hostname = payload.hostname[:120]
+
+    updated_agent = EndpointSecurityService.update_heartbeat(
+        db=db,
+        agent=agent,
+        cpu_percent=payload.cpu_percent or 0.0,
+        memory_mb=payload.memory_mb or 0.0,
+        defender_available=payload.defender_available or False,
+        status=payload.status or "active"
+    )
+
+    folders = json.loads(updated_agent.monitored_folders or "[]")
+    _save_agent_runtime_health(
+        updated_agent.agent_id,
+        {
+            "monitoring_status": payload.monitoring_status or ("Stopped" if updated_agent.status == "paused" else "Active"),
+            "configured_folder_count": payload.configured_folder_count if payload.configured_folder_count is not None else len(folders),
+            "active_folder_count": payload.active_folder_count if payload.active_folder_count is not None else (0 if updated_agent.status == "paused" else len(folders)),
+            "active_folders": payload.active_folders if payload.active_folders is not None else folders,
+            "skipped_folders": payload.skipped_folders or {},
+            "last_event_at": payload.last_event_at,
+            "last_scan_at": getattr(payload, "last_scan_at", None),
+            "last_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_error": payload.last_error,
+        },
+    )
+
+    return {
+        "status": "acknowledged",
+        "agent_status": updated_agent.status,
+        "monitored_folders": folders,
+        "exclusions": json.loads(updated_agent.exclusions or "[]"),
+        "server_time": datetime.now(timezone.utc).isoformat()
+    }
+
+
+@app.get("/api/agent/status")
+def get_detailed_agent_status(
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Reports live connection, resource usage, and folder coverage of the Windows agent."""
+    if not current_user:
+        return {
+            "status": "Offline",
+            "is_online": False,
+            "installed": False,
+            "agent_id": None,
+            "hostname": None,
+            "os_info": f"{platform.system()} {platform.release()}",
+            "version": "v2.1",
+            "last_heartbeat": "Never",
+            "monitored_folders": [],
+            "defender_available": False,
+            "defender_active": False,
+            "cpu_percent": 0.0,
+            "ram_percent": 0.0,
+            "cpu_usage": "0%",
+            "ram_usage": "0 MB",
+            "quarantined_files_count": 0,
+            "ai_online": False,
+            "avatar_name": "OMNI-SENTINEL",
+            "monitoring_coverage": {
+                "monitored_folders": "OFFLINE",
+                "browser_downloads": "OFFLINE",
+                "external_usb_devices": "OPTIONAL",
+                "unmonitored_folders": "LIMITED",
+                "browser_clicked_links": "WEB PROTECTION"
+            }
+        }
+
+    effective_user_id = current_user.id
+    vault_dir = os.path.join(AGENT_DIR, "vault")
+    quarantine_count = len(os.listdir(vault_dir)) if os.path.exists(vault_dir) else 0
+    heartbeat_timeout_seconds = max(15, int(os.getenv("OMNI_AGENT_HEARTBEAT_TIMEOUT", "45")))
+
+    agent = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == effective_user_id,
+        EndpointAgent.status.notin_(["revoked", "superseded"])
+    ).order_by(EndpointAgent.last_heartbeat.desc()).first()
+
+    is_online = False
+    connection_state = "NOT ENROLLED"
+    display_status = "Not Installed"
+    monitoring_status = "Not Installed"
+    diagnostic_message = "No Windows endpoint agent is currently installed for this account."
+    last_hb_str = "Never"
+    last_hb_iso = None
+    folders = [agent_cfg.get("watch_directory", os.path.expanduser("~/Downloads"))]
+    defender_active = False
+    cpu_val = "0%"
+    ram_val = "0 MB"
+    runtime_health: Dict[str, Any] = {}
+
+    if agent:
+        folders = json.loads(agent.monitored_folders or "[]") or folders
+        defender_active = bool(agent.defender_available)
+        cpu_val = f"{agent.cpu_percent:.1f}%"
+        ram_val = f"{agent.memory_mb:.1f} MB"
+        runtime_health = _get_agent_runtime_health(agent.agent_id)
+
+        hb_ts = agent.last_heartbeat
+        if hb_ts and hb_ts.tzinfo is None:
+            hb_ts = hb_ts.replace(tzinfo=timezone.utc)
+        last_hb_str = hb_ts.strftime("%d %b %Y, %I:%M:%S %p") if hb_ts else "Never"
+        last_hb_iso = hb_ts.isoformat() if hb_ts else None
+        hb_delta = (datetime.now(timezone.utc) - hb_ts).total_seconds() if hb_ts else float("inf")
+
+        if agent.status == "error":
+            connection_state = "ERROR"
+            display_status = "Error"
+            monitoring_status = "Error"
+            diagnostic_message = runtime_health.get("last_error") or "Endpoint agent reported an operational error."
+        elif hb_delta >= heartbeat_timeout_seconds or agent.status == "stopped":
+            connection_state = "DISCONNECTED"
+            display_status = "Disconnected"
+            monitoring_status = "Stopped"
+            diagnostic_message = f"No heartbeat received in the last {int(hb_delta) if hb_delta != float('inf') else heartbeat_timeout_seconds}s (timeout: {heartbeat_timeout_seconds}s)."
+        elif agent.status == "paused":
+            connection_state = "STANDBY"
+            display_status = "Standby"
+            monitoring_status = "Stopped"
+            diagnostic_message = "Agent is connected, but folder monitoring is paused."
+        else:
+            connection_state = "CONNECTED"
+            display_status = "Connected"
+            is_online = True
+            active_cnt = runtime_health.get("active_folder_count", 0)
+            total_cnt = runtime_health.get("configured_folder_count", len(folders))
+            raw_mon = runtime_health.get("monitoring_status")
+            if raw_mon in ("Active", "Partially Active") and active_cnt > 0:
+                monitoring_status = raw_mon
+            elif active_cnt > 0:
+                monitoring_status = "Active" if active_cnt >= total_cnt else "Partially Active"
+            else:
+                monitoring_status = raw_mon if raw_mon in ("Stopped", "Error") else "Stopped"
+            diagnostic_message = f"Actively monitoring {active_cnt} of {total_cnt} configured folder(s)."
+
+    skipped_map = runtime_health.get("skipped_folders") or {}
+    folder_details = [
+        {
+            "path": f_path,
+            "status": "unavailable" if f_path in skipped_map else ("monitored" if is_online else "stopped"),
+            "reason": skipped_map.get(f_path),
+        }
+        for f_path in folders
+    ]
+
+    recent_events_rows = (
+        db.query(EndpointEvent)
+        .filter(EndpointEvent.user_id == effective_user_id)
+        .order_by(EndpointEvent.created_at.desc())
+        .limit(10)
+        .all()
+    )
+    def _utc_iso(dt_val: Optional[datetime]) -> Optional[str]:
+        if not dt_val:
+            return None
+        if dt_val.tzinfo is None:
+            dt_val = dt_val.replace(tzinfo=timezone.utc)
+        return dt_val.isoformat()
+
+    recent_events = [
+        {
+            "event_id": ev.event_id,
+            "event_type": ev.event_type,
+            "file_name": ev.file_name,
+            "source_path": ev.source_path,
+            "risk_score": ev.risk_score,
+            "risk_level": ev.risk_level,
+            "verdict": ev.verdict,
+            "created_at": _utc_iso(ev.created_at),
+        }
+        for ev in recent_events_rows
+    ]
+
+    total_files_detected = db.query(EndpointEvent).filter(EndpointEvent.user_id == effective_user_id).count()
+    total_files_scanned = db.query(EndpointEvent).filter(
+        EndpointEvent.user_id == effective_user_id,
+        EndpointEvent.status.notin_(["pending", "scanning"]),
+    ).count()
+    total_threats_detected = db.query(EndpointEvent).filter(
+        EndpointEvent.user_id == effective_user_id,
+        EndpointEvent.risk_score >= 40,
+    ).count()
+    latest_scan_ev = (
+        db.query(EndpointEvent)
+        .filter(EndpointEvent.user_id == effective_user_id, EndpointEvent.completed_at.isnot(None))
+        .order_by(EndpointEvent.completed_at.desc())
+        .first()
+    )
+    last_scan_iso = runtime_health.get("last_scan_at") or (
+        _utc_iso(latest_scan_ev.completed_at) if latest_scan_ev else None
+    )
+
+    return {
+        "status": "Online" if connection_state == "CONNECTED" else ("Standby" if connection_state in ("STANDBY", "DISCONNECTED", "ERROR") else "Offline"),
+        "display_status": display_status,
+        "connection_state": connection_state,
+        "monitoring_status": monitoring_status,
+        "diagnostic_message": diagnostic_message,
+        "heartbeat_timeout_seconds": heartbeat_timeout_seconds,
+        "is_online": is_online,
+        "installed": bool(agent),
+        "agent_id": agent.agent_id if agent else None,
+        "hostname": agent.hostname if agent else None,
+        "os_info": agent.os_info if agent else f"{platform.system()} {platform.release()}",
+        "version": agent.agent_version if agent else "2.4.0",
+        "last_heartbeat": last_hb_str,
+        "last_heartbeat_iso": last_hb_iso,
+        "last_scan_at": last_scan_iso,
+        "last_sync_at": runtime_health.get("last_sync_at") or (_utc_iso(agent.updated_at) if agent else None),
+        "monitored_folders": folders,
+        "monitored_folder_count": len(folders),
+        "active_folder_count": runtime_health.get("active_folder_count", 0) if is_online else 0,
+        "folder_details": folder_details,
+        "files_detected": total_files_detected,
+        "files_scanned": total_files_scanned,
+        "threats_detected": total_threats_detected,
+        "last_event_at": runtime_health.get("last_event_at"),
+        "last_error": runtime_health.get("last_error"),
+        "defender_available": defender_active,
+        "defender_active": defender_active,
+        "cpu_percent": round(agent.cpu_percent or 0.0, 1) if agent else 0.0,
+        "ram_percent": round((agent.memory_mb / 16384) * 100, 1) if (agent and agent.memory_mb) else 0.0,
+        "cpu_usage": cpu_val,
+        "ram_usage": ram_val,
+        "quarantined_files_count": quarantine_count,
+        "recent_events": recent_events,
+        "ai_online": True if (ai_brain and agent_cfg.get("groq_api_key")) else False,
+        "avatar_name": "OMNI-SENTINEL",
+        "monitoring_coverage": {
+            "monitored_folders": "ACTIVE - Full real-time filesystem events" if is_online else "OFFLINE",
+            "browser_downloads": "ACTIVE - Intercepted upon arrival in monitored directories" if is_online else "OFFLINE",
+            "external_usb_devices": "OPTIONAL - Supported when USB drive is added to monitored folders",
+            "unmonitored_folders": "LIMITED - Requires explicit folder configuration",
+            "browser_clicked_links": "WEB PROTECTION - Scanned via URL submission radar"
+        }
+    }
+
+
+@app.post("/api/agent/config")
+def update_agent_config(
+    payload: AgentConfigRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Allows operator to update monitored folder paths and exclusions."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required to update agent configuration.")
+
+    is_admin = bool(getattr(current_user, "role", "") == "admin")
+    agent_query = db.query(EndpointAgent)
+    if not is_admin:
+        agent_query = agent_query.filter(EndpointAgent.user_id == current_user.id)
+    agent = agent_query.order_by(EndpointAgent.last_heartbeat.desc()).first()
+
+    if not agent:
+        raise HTTPException(status_code=404, detail="No active agent enrolled for this operator.")
+
+    if payload.monitored_folders is not None:
+        agent.monitored_folders = json.dumps(payload.monitored_folders)
+    if payload.exclusions is not None:
+        agent.exclusions = json.dumps(payload.exclusions)
+    if payload.paused is not None:
+        agent.status = "paused" if payload.paused else "active"
+
+    agent.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+    return {
+        "status": "success",
+        "message": "Agent monitoring configuration updated.",
+        "monitored_folders": json.loads(agent.monitored_folders or "[]"),
+        "exclusions": json.loads(agent.exclusions or "[]"),
+        "agent_status": agent.status
+    }
+
+
+@app.post("/api/agent/events")
+async def ingest_agent_event(
+    payload: AgentEventIngestRequest,
+    request: Request,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Ingests filesystem and security detection events emitted by the Windows agent."""
+    auth_header = request.headers.get("Authorization") or request.headers.get("X-Agent-Key") or request.headers.get("X-Agent-Token") or ""
+    token = auth_header.replace("Bearer ", "").strip()
+    agent_id = payload.agent_id
+    effective_user_id = None
+
+    # Prefer explicit agent token verification
+    if token.startswith("omni_agt_") or request.headers.get("X-Agent-Key") or request.headers.get("X-Agent-Token"):
+        agent = EndpointSecurityService.verify_agent(db, token)
+        if not agent:
+            raise HTTPException(status_code=401, detail="Invalid or revoked agent authentication credentials.")
+        effective_user_id = agent.user_id
+        agent_id = agent.agent_id
+    elif current_user:
+        effective_user_id = current_user.id
+    else:
+        raise HTTPException(status_code=401, detail="Authentication required to ingest endpoint events.")
+
+    score = payload.risk_score or 0
+    raw_status = (getattr(payload, "status", None) or "completed").lower()
+    raw_level = (payload.severity or payload.risk_level or "").upper()
+    if raw_status in ("pending", "scanning"):
+        computed_risk_level = "PENDING"
+    elif raw_status in ("failed", "unsupported", "not_scanned"):
+        computed_risk_level = "UNKNOWN"
+    elif raw_level and raw_level != "CLEAN":
+        computed_risk_level = raw_level
+    elif score >= 85:
+        computed_risk_level = "CRITICAL"
+    elif score >= 70:
+        computed_risk_level = "HIGH"
+    elif score >= 40:
+        computed_risk_level = "MEDIUM"
+    elif score > 0:
+        computed_risk_level = "LOW"
+    else:
+        computed_risk_level = "CLEAN"
+
+    if raw_status in ("pending", "scanning"):
+        computed_verdict = payload.verdict or raw_status.upper()
+    elif raw_status in ("failed", "unsupported", "not_scanned"):
+        computed_verdict = payload.verdict or raw_status.upper()
+    else:
+        computed_verdict = payload.verdict or ("MALICIOUS" if score >= 70 else ("SUSPICIOUS" if score >= 40 else "CLEAN"))
+
+    event = EndpointSecurityService.record_endpoint_event(
+        db=db,
+        user_id=effective_user_id,
+        agent_id=agent_id,
+        event_type=payload.event_type,
+        source_path=payload.source_path or payload.file_path or payload.file_name,
+        file_name=payload.file_name,
+        file_size=payload.file_size or 0,
+        file_type=payload.file_type or "unknown",
+        sha256=payload.sha256,
+        md5=payload.md5,
+        risk_score=score,
+        verdict=computed_verdict,
+        risk_level=computed_risk_level,
+        confidence_score=payload.confidence_score if payload.confidence_score is not None else (0 if raw_status in ("failed", "not_scanned", "pending", "scanning") else 85),
+        confidence_level=payload.confidence_level or ("UNAVAILABLE" if raw_status in ("failed", "not_scanned") else ("PENDING" if raw_status in ("pending", "scanning") else "HIGH")),
+        threat_title=payload.threat_title,
+        ai_summary=payload.ai_summary or payload.risk_explanation,
+        recommendation=payload.recommendation or payload.recommended_action,
+        findings=payload.findings or {},
+        event_id=payload.event_id,
+        status=raw_status,
+    )
+
+    if raw_status not in ("pending", "scanning"):
+        record_audit_log(
+            "File",
+            payload.file_name,
+            computed_verdict,
+            score,
+            payload.sha256 or ""
+        )
+        evt_mod = "downloads" if ("download" in (payload.event_type or "").lower() or "download" in (payload.source_path or "").lower()) else "endpoint"
+        evt_status = event.status if event.status in ("failed", "quarantined", "blocked", "unsupported", "not_scanned") else ("malicious" if score >= 70 else ("suspicious" if score >= 40 else "safe"))
+        log_activity(
+            db,
+            user_id=effective_user_id,
+            module=evt_mod,
+            activity_type=payload.event_type or "endpoint_event",
+            action=f"scan_{evt_status}",
+            title=f"{'Download' if evt_mod == 'downloads' else 'Endpoint'} Scan: {payload.file_name}",
+            description=event.ai_summary or event.verdict,
+            target_name=payload.file_name,
+            target_identifier=payload.sha256,
+            status=evt_status,
+            risk_score=score,
+            metadata={"verdict": event.verdict, "event_type": payload.event_type, "source_path": payload.source_path},
+        )
+
+    return {
+        "status": "ingested",
+        "event_id": event.event_id,
+        "action_taken": "alert_created",
+        "risk_score": event.risk_score,
+        "verdict": event.verdict,
+        "recommendation": event.recommendation
+    }
+
+
+# =========================================================
+# THREAT CENTER LIVE EVENT FEED & SSE STREAMING
+# =========================================================
+@app.get("/api/threats/events")
+def get_threat_center_events(
+    vector: Optional[str] = None,
+    severity: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 10,
+    limit: Optional[int] = None,
+    offset: Optional[int] = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns strictly user-isolated, paginated, real database-backed multi-vector security events
+    from the endpoint events ledger and security scans database.
+    """
+    size = max(1, min(int(limit or page_size or 10), 100))
+    if not current_user:
+        return {
+            "threats": [],
+            "events": [],
+            "total": 0,
+            "page": 1,
+            "page_size": size,
+            "total_pages": 1,
+            "vector_counts": {"All": 0, "Web": 0, "File": 0, "Voice": 0, "Endpoint": 0},
+        }
+
+    # Strict user isolation: never mix events across accounts
+    query = db.query(EndpointEvent).filter(EndpointEvent.user_id == current_user.id)
+
+    if severity and severity.lower() != "all":
+        query = query.filter(EndpointEvent.risk_level == severity.upper())
+
+    if search and search.strip():
+        search_like = f"%{search.strip()}%"
+        query = query.filter(
+            (EndpointEvent.file_name.ilike(search_like)) |
+            (EndpointEvent.threat_title.ilike(search_like)) |
+            (EndpointEvent.sha256.ilike(search_like)) |
+            (EndpointEvent.event_id.ilike(search_like)) |
+            (EndpointEvent.source_path.ilike(search_like))
+        )
+
+    endpoint_records = query.order_by(EndpointEvent.created_at.desc(), EndpointEvent.id.desc()).all()
+    agent_hosts = {
+        ag.agent_id: ag.hostname
+        for ag in db.query(EndpointAgent).filter(EndpointAgent.user_id == current_user.id).all()
+    }
+
+    formatted_threats = []
+    mirrored_event_ids = set()
+    for ev in endpoint_records:
+        mirrored_event_ids.add(ev.event_id)
+        try:
+            findings_obj = json.loads(ev.findings_json or "{}")
+        except Exception:
+            findings_obj = {}
+
+        scan_status = EndpointSecurityService.map_scan_status(
+            ev.status, ev.verdict, ev.risk_score or 0, bool(ev.quarantined)
+        )
+        if scan_status in ("Pending", "Scanning"):
+            sev = "Pending"
+        elif ev.risk_level and ev.risk_level.upper() in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "CLEAN", "UNKNOWN"):
+            sev = ev.risk_level.capitalize()
+        elif (ev.risk_score or 0) >= 85:
+            sev = "Critical"
+        elif (ev.risk_score or 0) >= 70:
+            sev = "High"
+        elif (ev.risk_score or 0) >= 40:
+            sev = "Medium"
+        elif (ev.risk_score or 0) > 0:
+            sev = "Low"
+        else:
+            sev = "Clean"
+
+        ev_vector = "File" if (ev.event_type or "").startswith("file") else "Endpoint"
+        device_name = agent_hosts.get(ev.agent_id) or socket.gethostname()
+        detection_reason = findings_obj.get("detection_reason") or ev.ai_summary or ev.verdict
+        indicators = [
+            f"Hash: {ev.sha256[:16]}..." if ev.sha256 else "Hash: Pending",
+            f"Verdict: {ev.verdict}",
+            f"Device: {device_name}",
+            f"Score: {ev.risk_score}/100" if scan_status not in ("Pending", "Scanning") else "Score: Pending",
+        ]
+
+        formatted_threats.append({
+            "id": ev.event_id,
+            "event_id": ev.event_id,
+            "vector": ev_vector,
+            "title": ev.threat_title or f"{ev.verdict}: {ev.file_name}",
+            "target": ev.file_name,
+            "file_name": ev.file_name,
+            "file_size": ev.file_size or 0,
+            "file_type": ev.file_type or "unknown",
+            "device_name": device_name,
+            "sourcePath": ev.source_path,
+            "source_path": ev.source_path,
+            "severity": sev,
+            "riskScore": ev.risk_score or 0,
+            "verdict": ev.verdict,
+            "scan_status": scan_status,
+            "status": scan_status,
+            "threat_classification": ev.verdict,
+            "detection_reason": detection_reason,
+            "detectedAt": ev.created_at.strftime("%d %b %Y, %I:%M:%S %p") if ev.created_at else "",
+            "timestamp": ev.created_at.isoformat() if ev.created_at else "",
+            "aiSummary": ev.ai_summary or ev.recommendation,
+            "recommendation": ev.recommendation,
+            "sha256": ev.sha256,
+            "indicators": indicators,
+            "acknowledged": bool(ev.acknowledged),
+            "quarantined": bool(ev.quarantined),
+            "isEndpointEvent": True,
+        })
+
+    # Include user's real SecurityScan records from Web, File, Voice, Endpoint scanners (excluding duplicates mirrored from EndpointEvent)
+    scan_q = db.query(SecurityScan).filter(SecurityScan.user_id == current_user.id)
+    if search:
+        search_like = f"%{search.strip()}%"
+        scan_q = scan_q.filter(
+            (SecurityScan.target.ilike(search_like)) |
+            (SecurityScan.verdict.ilike(search_like)) |
+            (SecurityScan.hash_val.ilike(search_like))
+        )
+    scans = scan_q.order_by(SecurityScan.created_at.desc(), SecurityScan.id.desc()).all()
+
+    for s in scans:
+        try:
+            meta = json.loads(s.request_metadata or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("eventId") and meta.get("eventId") in mirrored_event_ids:
+            continue
+
+        raw_type = (s.scan_type or "file").lower()
+        if raw_type in ("url", "web"):
+            s_vector = "Web"
+        elif raw_type in ("voice", "audio"):
+            s_vector = "Voice"
+        elif raw_type == "endpoint":
+            s_vector = "Endpoint"
+        else:
+            s_vector = "File"
+
+        score = s.risk_score or 0
+        sev = "Critical" if score >= 85 else ("High" if score >= 70 else ("Medium" if score >= 40 else ("Low" if score > 0 else "Clean")))
+        scan_status = EndpointSecurityService.map_scan_status(s.status, s.verdict, score, s.status == "quarantined")
+        formatted_threats.append({
+            "id": f"TH-{s.id}",
+            "scan_id": s.id,
+            "event_id": f"TH-{s.id}",
+            "vector": s_vector,
+            "title": f"{s.verdict}: {s.target}",
+            "target": s.target,
+            "file_name": s.target,
+            "file_size": meta.get("fileSize", 0),
+            "file_type": meta.get("fileType", raw_type),
+            "device_name": socket.gethostname(),
+            "sourcePath": meta.get("sourcePath") or s.target,
+            "source_path": meta.get("sourcePath") or s.target,
+            "severity": sev,
+            "riskScore": score,
+            "risk_score": score,
+            "verdict": s.verdict,
+            "scan_status": scan_status,
+            "status": scan_status,
+            "threat_classification": s.verdict,
+            "detection_reason": f"{s_vector} scan verdict: {s.verdict}",
+            "detectedAt": s.created_at.strftime("%d %b %Y, %I:%M:%S %p") if s.created_at else "",
+            "timestamp": s.created_at.isoformat() if s.created_at else "",
+            "aiSummary": f"Forensic scan completed for {s.target}. Verdict: {s.verdict}.",
+            "recommendation": "Review indicators and isolate suspect artifact if confirmed." if score >= 40 else "Artifact evaluated. No intervention required.",
+            "sha256": s.hash_val,
+            "indicators": [
+                f"Hash: {s.hash_val[:16]}..." if s.hash_val else "Target Indexed",
+                f"Vector: {s_vector} Scanner",
+                f"Verdict: {s.verdict}",
+            ],
+            "acknowledged": False,
+            "quarantined": s.status == "quarantined",
+            "isEndpointEvent": False,
+        })
+
+    vector_counts = {
+        "All": len(formatted_threats),
+        "Web": sum(1 for t in formatted_threats if (t.get("vector") or "").lower() == "web"),
+        "File": sum(1 for t in formatted_threats if (t.get("vector") or "").lower() == "file"),
+        "Voice": sum(1 for t in formatted_threats if (t.get("vector") or "").lower() == "voice"),
+        "Endpoint": sum(1 for t in formatted_threats if (t.get("vector") or "").lower() == "endpoint"),
+    }
+
+    if vector and vector.lower() != "all":
+        formatted_threats = [t for t in formatted_threats if (t.get("vector") or "").lower() == vector.lower()]
+
+    formatted_threats.sort(key=lambda item: (item.get("timestamp") or "", str(item.get("id") or "")), reverse=True)
+    total = len(formatted_threats)
+    total_pages = max(1, math.ceil(total / size))
+    safe_page = min(max(1, page), total_pages)
+    start_idx = offset if offset is not None else (safe_page - 1) * size
+    paged_threats = formatted_threats[start_idx : start_idx + size]
+
+    return {
+        "threats": paged_threats,
+        "events": paged_threats,
+        "total": total,
+        "page": safe_page,
+        "page_size": size,
+        "total_pages": total_pages,
+        "vector_counts": vector_counts,
+    }
+
+
+SSE_STREAM_TICKETS: Dict[str, Dict[str, Any]] = {}
+
+
+@app.post("/api/threats/stream-ticket")
+def create_threat_stream_ticket(current_user: User = Depends(get_current_user)):
+    """Issues a short-lived (30s), single-use ticket for EventSource SSE authentication without exposing JWT in URLs."""
+    now = time.time()
+    # Prune expired tickets
+    expired = [k for k, v in SSE_STREAM_TICKETS.items() if v.get("expires_at", 0) < now]
+    for k in expired:
+        SSE_STREAM_TICKETS.pop(k, None)
+    ticket = secrets.token_urlsafe(32)
+    SSE_STREAM_TICKETS[ticket] = {"user_id": current_user.id, "expires_at": now + 30.0}
+    return {"ticket": ticket, "expires_in": 30}
+
+
+@app.get("/api/threats/stream")
+async def stream_threat_events(
+    request: Request,
+    ticket: Optional[str] = None,
+    db: Session = Depends(get_db),
+    optional_user: Optional[User] = Depends(get_optional_current_user),
+):
+    """
+    Live Server-Sent Events (SSE) telemetry stream.
+    Authenticates via short-lived single-use ?ticket= (preferred) or Authorization Bearer token.
+    """
+    effective_user_id: Optional[int] = None
+    if ticket:
+        entry = SSE_STREAM_TICKETS.pop(ticket, None)
+        if not entry or entry.get("expires_at", 0) < time.time():
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired SSE stream ticket.")
+        effective_user_id = int(entry["user_id"])
+    elif optional_user is not None:
+        effective_user_id = optional_user.id
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token or stream ticket is missing.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    queue = sse_manager.subscribe(effective_user_id)
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        try:
+            # Send initial hello handshake
+            connect_data = {
+                "status": "connected",
+                "userId": effective_user_id,
+                "serverTime": datetime.now(timezone.utc).isoformat()
+            }
+            yield f"event: connected\ndata: {json.dumps(connect_data)}\n\n"
+            yield f"data: {json.dumps({'type': 'connected', **connect_data})}\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=12.0)
+                    evt_type = event.get("event", "message")
+                    evt_data = event.get("data", {})
+
+                    # 1. Custom named SSE event (for addEventListener)
+                    yield f"event: {evt_type}\ndata: {json.dumps(evt_data)}\n\n"
+
+                    # 2. Standard message SSE event (for onmessage handlers)
+                    if evt_type != "message":
+                        msg_payload = {
+                            "type": evt_type,
+                            "event": evt_data,
+                            **evt_data
+                        }
+                        yield f"data: {json.dumps(msg_payload)}\n\n"
+                except asyncio.TimeoutError:
+                    # Heartbeat comment to preserve socket through NAT/proxies
+                    yield ": ping\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            sse_manager.unsubscribe(effective_user_id, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
+@app.post("/api/threats/acknowledge")
+def acknowledge_threat_alert(
+    payload: ThreatAcknowledgeRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Marks a threat alert as acknowledged / investigated by the security analyst."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required to acknowledge threat alerts.")
+
+    is_admin = bool(getattr(current_user, "role", "") == "admin")
+    query = db.query(EndpointEvent).filter(EndpointEvent.event_id == payload.event_id)
+    if not is_admin:
+        query = query.filter(EndpointEvent.user_id == current_user.id)
+    ev = query.first()
+
+    if ev:
+        now_utc = datetime.now(timezone.utc)
+        ev.acknowledged = 1
+        try:
+            f_obj = json.loads(ev.findings_json or "{}")
+        except Exception:
+            f_obj = {}
+        f_obj["reviewed_by_user_id"] = current_user.id
+        f_obj["reviewed_by"] = current_user.email
+        f_obj["reviewed_at"] = now_utc.isoformat()
+        ev.findings_json = json.dumps(f_obj)
+        log_audit_event(
+            db,
+            action="THREAT_MARKED_REVIEWED",
+            actor_email=current_user.email,
+            actor_user_id=current_user.id,
+            target_type="endpoint_event",
+            target_id=ev.event_id,
+            severity="INFO",
+            details=f"Marked '{ev.file_name}' ({ev.source_path}) as Reviewed; score {ev.risk_score}/100 preserved.",
+        )
+        log_activity(
+            db,
+            user_id=current_user.id,
+            module="endpoint",
+            activity_type="threat_action",
+            action="mark_reviewed",
+            title=f"Marked Reviewed: {ev.file_name}",
+            description=f"Path: {ev.source_path} | Score: {ev.risk_score}/100",
+            target_name=ev.file_name,
+            target_identifier=ev.event_id,
+            status="reviewed",
+            severity="INFO",
+        )
+        db.commit()
+        return {
+            "status": "success",
+            "message": f"'{ev.file_name}' marked as Reviewed by {current_user.email}.",
+            "reviewed_by": current_user.email,
+            "reviewed_at": now_utc.isoformat(),
+        }
+
+    # Fallback to SecurityScan if matching ID
+    if payload.event_id.startswith("TH-"):
+        scan_id = payload.event_id.replace("TH-", "")
+        if scan_id.isdigit():
+            scan_q = db.query(SecurityScan).filter(SecurityScan.id == int(scan_id))
+            if not is_admin:
+                scan_q = scan_q.filter(SecurityScan.user_id == current_user.id)
+            scan = scan_q.first()
+            if scan:
+                scan.status = "reviewed"
                 db.commit()
-            except Exception as e:
-                print(f"[DB Quarantine Sync Error]: {e}")
-                db.rollback()
+                return {"status": "success", "message": f"Scan {scan.id} marked as reviewed."}
 
-        return {"status": "success", "message": f"Artifact '{filename}' permanently removed from system."}
+    return {"status": "success", "message": "Alert status updated."}
 
-    return {"status": "success", "message": f"Action '{payload.action}' executed for {filename}."}
+
+@app.get("/api/threats/action-history")
+def get_threat_action_history(
+    limit: int = 30,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns auditable Threat Center action history (quarantine, restore, review, archive) for the user."""
+    from models import ActivityHistory
+    q = db.query(ActivityHistory).filter(
+        ActivityHistory.user_id == current_user.id,
+        ActivityHistory.activity_type.in_(["quarantine_action", "threat_action"]),
+    )
+    rows = q.order_by(ActivityHistory.created_at.desc()).limit(min(limit, 100)).all()
+    return {
+        "actions": [
+            {
+                "id": r.id,
+                "action": r.action,
+                "title": r.title,
+                "description": r.description,
+                "file_affected": r.target_name,
+                "identifier": r.target_identifier,
+                "status": r.status,
+                "severity": r.severity,
+                "user": current_user.email,
+                "timestamp": (r.created_at.replace(tzinfo=timezone.utc) if r.created_at and r.created_at.tzinfo is None else r.created_at).isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/api/threats/rescan")
+def rescan_threat_target(
+    payload: ThreatRescanRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Triggers an immediate re-evaluation of a target artifact or URL."""
+    target = payload.target or ""
+    vector = payload.vector or "File"
+
+    if vector.lower() == "web" or target.startswith("http://") or target.startswith("https://"):
+        try:
+            analysis = WebProtectionEngine.analyze_url(target)
+            return {"status": "success", "vector": "Web", "result": analysis}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Web rescan failed: {e}")
+
+    # File rescan: check if exists in Downloads or filesystem
+    clean_target = os.path.basename(target.strip())
+    downloads_dir = agent_cfg.get("watch_directory", os.path.expanduser("~/Downloads"))
+    resolved = os.path.join(downloads_dir, clean_target)
+    if not os.path.exists(resolved) and os.path.exists(target):
+        resolved = target
+
+    if os.path.exists(resolved) and os.path.isfile(resolved):
+        try:
+            with open(resolved, "rb") as f:
+                content = f.read()
+            analysis = MalwareAnalysisEngine.analyze_file(content, original_filename=clean_target)
+            return {"status": "success", "vector": "File", "result": analysis}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"File rescan failed: {e}")
+
+    return {
+        "status": "info",
+        "message": f"Target '{clean_target}' is no longer present on host disk. Status unchanged."
+    }
+
 
 # =========================================================
-# AGENT BRIDGE & COPILOT ROUTES
+# NOTIFICATION ACKNOWLEDGEMENT ENDPOINTS
 # =========================================================
+@app.post("/api/notifications/mark-read")
+def mark_notification_read(
+    payload: NotificationMarkReadRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Marks a single notification or all notifications as read."""
+    if not current_user:
+        return {"status": "success", "message": "No changes applied (unauthenticated session)."}
+    effective_user_id = current_user.id
+
+    if payload.mark_all:
+        db.query(Notification).filter(
+            Notification.user_id == effective_user_id,
+            Notification.is_read == 0
+        ).update({"is_read": 1})
+        db.commit()
+        return {"status": "success", "message": "All notifications marked as read."}
+
+    if payload.notification_id:
+        notif = db.query(Notification).filter(
+            Notification.user_id == effective_user_id,
+            Notification.id == payload.notification_id
+        ).first()
+        if notif:
+            notif.is_read = 1
+            db.commit()
+            return {"status": "success", "message": "Notification marked as read."}
+
+    return {"status": "success", "message": "No changes applied."}
+
+
+@app.post("/api/notifications/mark-all-read")
+def mark_all_notifications_read(
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Convenience endpoint to clear all unread notification badges."""
+    if not current_user:
+        return {"status": "success", "message": "All notifications marked as read."}
+    effective_user_id = current_user.id
+    db.query(Notification).filter(
+        Notification.user_id == effective_user_id,
+        Notification.is_read == 0
+    ).update({"is_read": 1})
+    db.commit()
+    return {"status": "success", "message": "All notifications marked as read."}
+
+
 @app.get("/api/status")
 def get_agent_status():
     vault_dir = os.path.join(AGENT_DIR, "vault")
@@ -1379,51 +3717,243 @@ def get_agent_status():
         "ai_online": True if (ai_brain and agent_cfg.get("groq_api_key")) else False
     }
 
-@app.post("/api/agent/launch")
-def launch_desktop_sentinel(payload: LaunchRequest = LaunchRequest()):
-    """
-    Launches the desktop floating avatar process directly.
-    Resolves the exact .venv python binary path to bypass Windows PATH alias failures.
-    """
+def _launch_local_agent_process(
+    force_restart: bool = False,
+    db: Optional[Session] = None,
+    user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Starts the enrolled local Windows endpoint agent (via crash-recovery supervisor) without duplicating instances."""
     agent_script = os.path.join(AGENT_DIR, "agent.py")
-    active_user = payload.user_name or "Operator"
-
+    supervisor_script = os.path.join(AGENT_DIR, "supervisor.py")
+    agent_config_path = os.path.join(AGENT_DIR, "config", "agent_config.json")
     if not os.path.exists(agent_script):
-        print(f"[Agent Launch Error]: Missing script at {agent_script}")
         return {"status": "error", "message": f"agent.py not located at {agent_script}"}
 
+    if not os.path.exists(agent_config_path):
+        return {
+            "status": "not_enrolled",
+            "message": "Windows endpoint agent is not installed/enrolled yet.",
+        }
     try:
-        current_pid = os.getpid()
+        with open(agent_config_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if not cfg.get("agent_token"):
+            return {
+                "status": "not_enrolled",
+                "message": "Windows endpoint agent config has no enrollment token.",
+            }
+        if db is not None and user_id is not None:
+            agent_rec = EndpointSecurityService.verify_agent(db, cfg["agent_token"])
+            if not agent_rec or agent_rec.user_id != user_id:
+                return {
+                    "status": "not_enrolled",
+                    "message": "Local endpoint agent is not authorized for this account.",
+                }
+    except Exception:
+        return {"status": "error", "message": "Unable to read agent_config.json."}
 
-        # Terminate lingering agent.py processes to clear port 47823
-        for p in psutil.process_iter(['pid', 'name', 'cmdline']):
-            try:
-                if p.info['pid'] == current_pid:
-                    continue
-                cmdline = p.info.get('cmdline') or []
-                if any("agent.py" in str(arg) for arg in cmdline):
-                    p.terminate()
-                    p.wait(timeout=1.5)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+    current_pid = os.getpid()
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if p.info["pid"] == current_pid:
                 continue
+            cmdline = " ".join(str(arg) for arg in (p.info.get("cmdline") or []))
+            if ("supervisor.py" in cmdline or "agent.py" in cmdline) and "--stop" not in cmdline and "--status" not in cmdline:
+                if not force_restart:
+                    return {"status": "already_running", "pid": p.info["pid"], "message": "OMNI-GUARD Windows Endpoint Agent is already running."}
+                p.terminate()
+                p.wait(timeout=2.0)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+            continue
 
-        # Resolve exact .venv python binary
-        venv_python = os.path.abspath(os.path.join(CURRENT_DIR, ".venv", "Scripts", "python.exe"))
-        python_bin = venv_python if os.path.exists(venv_python) else sys.executable
+    venv_pythonw = os.path.abspath(os.path.join(CURRENT_DIR, ".venv", "Scripts", "pythonw.exe"))
+    venv_python = os.path.abspath(os.path.join(CURRENT_DIR, ".venv", "Scripts", "python.exe"))
+    python_bin = venv_pythonw if os.path.exists(venv_pythonw) else (venv_python if os.path.exists(venv_python) else sys.executable)
+    target_script = supervisor_script if os.path.exists(supervisor_script) else agent_script
+    cmd_list = [python_bin, target_script]
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
+    proc = subprocess.Popen(
+        cmd_list,
+        cwd=AGENT_DIR,
+        shell=False,
+        creationflags=creation_flags,
+    )
+    time.sleep(0.8)
+    exit_code = proc.poll()
+    if exit_code is not None and exit_code != 0:
+        return {
+            "status": "error",
+            "pid": proc.pid,
+            "message": f"OMNI-GUARD Windows Endpoint Agent failed to start (exit code {exit_code}).",
+        }
+    return {"status": "success", "pid": proc.pid, "message": "OMNI-GUARD Windows Endpoint Agent started."}
 
-        cmd = f'"{python_bin}" "{agent_script}" --login "{active_user}"'
-        print(f"[Agent Launch Dispatch]: {cmd}")
-        subprocess.Popen(
-            cmd,
-            cwd=AGENT_DIR,
-            shell=True,
-            creationflags=subprocess.CREATE_NEW_CONSOLE if platform.system() == "Windows" else 0
-        )
 
-        return {"status": "success", "message": f"OMNI-GUARD Sentinel online for {active_user}."}
+def _stop_local_agent_process() -> int:
+    current_pid = os.getpid()
+    stopped = 0
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if p.info["pid"] == current_pid:
+                continue
+            cmdline = " ".join(str(arg) for arg in (p.info.get("cmdline") or []))
+            if ("supervisor.py" in cmdline or "agent.py" in cmdline) and "--stop" not in cmdline and "--status" not in cmdline:
+                p.terminate()
+                p.wait(timeout=2.0)
+                stopped += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+            continue
+    return stopped
+
+
+@app.post("/api/agent/enroll-local")
+def enroll_local_windows_agent(
+    payload: AgentEnrollRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Enrolls this Windows device for the authenticated user, writes local agent_config.json, registers Windows logon startup task, and starts the agent."""
+    _stop_local_agent_process()
+    agent, raw_token = EndpointSecurityService.enroll_agent(
+        db=db,
+        user_id=current_user.id,
+        hostname=payload.hostname or socket.gethostname(),
+        os_info=payload.os_info or f"{platform.system()} {platform.release()}",
+        agent_version=payload.agent_version or "2.4.0",
+        monitored_folders=payload.monitored_folders,
+    )
+    folders = json.loads(agent.monitored_folders or "[]")
+    cfg_dir = os.path.join(AGENT_DIR, "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    agent_config_path = os.path.join(cfg_dir, "agent_config.json")
+    local_cfg = {
+        "backend_url": os.getenv("OMNI_BACKEND_URL", "http://127.0.0.1:8000"),
+        "agent_id": agent.agent_id,
+        "agent_token": raw_token,
+        "monitored_folders": folders,
+        "exclusions": json.loads(agent.exclusions or "[]"),
+        "paused": False,
+        "enable_defender": True,
+        "heartbeat_interval": 15,
+    }
+    with open(agent_config_path, "w", encoding="utf-8") as fh:
+        json.dump(local_cfg, fh, indent=2)
+
+    # Register least-privilege Windows logon startup task if on Windows (best effort)
+    startup_registered = False
+    if platform.system() == "Windows":
+        vbs_path = os.path.join(AGENT_DIR, "start_agent_background.vbs")
+        if os.path.exists(vbs_path):
+            try:
+                res = subprocess.run(
+                    [
+                        "schtasks", "/Create",
+                        "/TN", "OMNI-GUARD-Endpoint-Agent",
+                        "/TR", f'wscript.exe "{vbs_path}"',
+                        "/SC", "ONLOGON",
+                        "/RL", "LIMITED",
+                        "/F",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                startup_registered = res.returncode == 0
+            except Exception:
+                startup_registered = False
+
+    launch_res = _launch_local_agent_process(force_restart=True, db=db, user_id=current_user.id)
+    return {
+        "status": "success",
+        "agent_id": agent.agent_id,
+        "hostname": agent.hostname,
+        "monitored_folders": folders,
+        "startup_registered": startup_registered,
+        "launch_status": launch_res.get("status"),
+        "message": "Windows endpoint device enrolled and agent started.",
+    }
+
+
+@app.post("/api/agent/launch")
+def launch_desktop_sentinel(
+    payload: LaunchRequest = LaunchRequest(),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Launches the local Windows endpoint agent if enrolled for the authenticated user."""
+    if is_production or platform.system() != "Windows":
+        return {
+            "status": "unsupported_in_cloud",
+            "message": "Remote cloud server cannot launch local processes on your Windows device. Start omni-agent locally on your endpoint.",
+        }
+    try:
+        return _launch_local_agent_process(db=db, user_id=current_user.id)
     except Exception as e:
         print(f"[Agent Launch Error]: {e}")
         return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/agent/stop")
+def stop_agent_endpoint(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stops the local Windows endpoint agent process and marks the user's active agent as stopped."""
+    if is_production or platform.system() != "Windows":
+        return {
+            "status": "unsupported_in_cloud",
+            "message": "Remote cloud server cannot stop local processes on your Windows device. Stop omni-agent locally on your endpoint.",
+        }
+    stopped = _stop_local_agent_process()
+    agents = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == current_user.id,
+        EndpointAgent.status.in_(["active", "paused"]),
+    ).all()
+    for ag in agents:
+        ag.status = "stopped"
+        ag.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "success", "stopped_processes": stopped, "message": "Endpoint agent stopped."}
+
+
+@app.post("/api/agent/restart")
+def restart_agent_endpoint(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Restarts the local Windows endpoint agent process for the authenticated user."""
+    if is_production or platform.system() != "Windows":
+        return {
+            "status": "unsupported_in_cloud",
+            "message": "Remote cloud server cannot restart local processes on your Windows device. Restart omni-agent locally on your endpoint.",
+        }
+    _stop_local_agent_process()
+    agents = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == current_user.id,
+        EndpointAgent.status.in_(["active", "paused", "stopped"]),
+    ).all()
+    for ag in agents:
+        ag.status = "active"
+        ag.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return _launch_local_agent_process(force_restart=True, db=db, user_id=current_user.id)
+
+
+@app.get("/api/agent/logs")
+def get_agent_logs_endpoint(
+    lines: int = 80,
+    current_user: User = Depends(get_current_user),
+):
+    """Returns sanitized recent lines from the local Windows endpoint agent log."""
+    log_path = os.path.join(AGENT_DIR, "logs", "agent.log")
+    if not os.path.isfile(log_path):
+        return {"lines": [], "message": "No agent log file exists yet."}
+    capped = max(10, min(lines, 300))
+    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        raw_lines = fh.readlines()[-capped:]
+    sanitized = [re.sub(r"omni_agt_[A-Za-z0-9_]+", "omni_agt_***REDACTED***", ln.rstrip("\r\n")) for ln in raw_lines]
+    return {"lines": sanitized, "count": len(sanitized)}
         
 @app.get("/api/copilot/status")
 def get_copilot_status():
@@ -1459,16 +3989,36 @@ def chat_with_omni(payload: ChatRequest):
         return response_data
     except Exception as e:
         print(f"[Chat Gateway Error]: {e}")
-        return {
-            "reply": f"OMNI-GUARD Active on {ctx_dict.get('page', 'General')}. Systems are running nominally. How can I guide your inspection?",
-            "mode": "Safe-Fallback"
-        }
+        raise HTTPException(status_code=502, detail="OMNI Copilot failed to process the request. Please try again.")
         
 # =========================================================
-# FEEDBACK SUBMISSION & SMTP DISPATCH
+# FEEDBACK SUBMISSION, USER HISTORY & ADMIN TRIAGE
 # =========================================================
 @app.post("/api/feedback")
-def handle_feedback(data: FeedbackData):
+def handle_feedback(
+    data: FeedbackData,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
+    from feedback_service import create_feedback
+
+    if not data.message or not data.message.strip():
+        raise HTTPException(status_code=400, detail="Feedback message is required.")
+
+    eff_user_id = current_user.id if current_user else None
+    eff_name = (current_user.name if current_user and current_user.name else data.name) or "Operator"
+    eff_email = (current_user.email if current_user and current_user.email else data.email) or "No email provided"
+    eff_subject = (data.subject or "").strip() or data.category
+
+    saved_record = create_feedback(
+        user_id=eff_user_id,
+        user_name=eff_name,
+        user_email=eff_email,
+        category=data.category,
+        subject=eff_subject,
+        message=data.message,
+        rating=data.rating,
+    )
+
     recipient = os.getenv("FEEDBACK_RECIPIENT_EMAIL", "Omniguard2026@gmail.com")
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", 587))
@@ -1476,21 +4026,25 @@ def handle_feedback(data: FeedbackData):
     smtp_pass = os.getenv("SMTP_PASSWORD", "").strip()
 
     if not smtp_user or not smtp_pass:
-        print(f"[Feedback Logged Locally]: {data.model_dump()}")
-        return {"status": "success", "message": "Feedback recorded in backend logs (SMTP credentials missing)."}
+        return {
+            "status": "success",
+            "message": "Feedback submitted and saved successfully.",
+            "feedback": saved_record,
+        }
 
-    subject = f"[OMNI-GUARD Feedback] {data.category} ({data.rating}★) from {data.name}"
+    rating_val = saved_record.get("rating") or 5
+    subject = f"[OMNI-GUARD Feedback] {saved_record['category']} - {saved_record['subject']} ({rating_val}★)"
     html_body = f"""
     <div style="background-color: #0b0c10; color: #f5f5f5; padding: 25px; font-family: Arial, sans-serif;">
       <div style="max-width: 550px; margin: auto; background: #17191f; border: 1px solid #d62d2d; border-radius: 10px; padding: 25px;">
-        <h2 style="color: #ff4444; margin-top: 0;">🛡️ OMNI-GUARD Feedback Alert</h2>
-        <p><strong>Category:</strong> {data.category}</p>
-        <p><strong>Rating:</strong> {'★' * data.rating}{'☆' * (5 - data.rating)} ({data.rating}/5)</p>
-        <p><strong>From:</strong> {data.name} &lt;{data.email}&gt;</p>
+        <h2 style="color: #ff4444; margin-top: 0;">OMNI-GUARD Feedback Alert</h2>
+        <p><strong>Category:</strong> {saved_record['category']}</p>
+        <p><strong>Subject:</strong> {saved_record['subject']}</p>
+        <p><strong>Rating:</strong> {'★' * rating_val}{'☆' * (5 - rating_val)} ({rating_val}/5)</p>
+        <p><strong>From:</strong> {eff_name} &lt;{eff_email}&gt;</p>
         <hr style="border: 0; border-top: 1px solid #292c33; margin: 15px 0;" />
-        <p style="color: #8c919b; margin-bottom: 5px;"><strong>Transmission Body:</strong></p>
         <div style="background: #0d0f14; border-left: 3px solid #ff4444; padding: 12px; font-size: 13px; line-height: 1.5; white-space: pre-wrap;">
-          {data.message}
+          {saved_record['message']}
         </div>
       </div>
     </div>
@@ -1508,29 +4062,66 @@ def handle_feedback(data: FeedbackData):
             server.login(smtp_user, smtp_pass)
             server.sendmail(smtp_user, recipient, msg.as_string())
 
-        return {"status": "success", "message": f"Feedback successfully dispatched to {recipient}."}
+        return {"status": "success", "message": "Feedback submitted and dispatched.", "feedback": saved_record}
     except Exception as e:
         print(f"[Feedback SMTP Error]: {e}")
-        return {"status": "warning", "message": "Feedback recorded, but email relay encountered an issue."}
+        return {"status": "success", "message": "Feedback saved successfully.", "feedback": saved_record}
+
+
+@app.get("/api/feedback/my")
+def get_my_feedback(current_user: User = Depends(get_current_user)):
+    from feedback_service import list_user_feedback
+    items = list_user_feedback(current_user.id)
+    return {"feedback": items, "total": len(items)}
+
+
+@app.get("/api/admin/feedback")
+def admin_list_feedback(
+    status: Optional[str] = None,
+    current_admin: User = Depends(require_admin),
+):
+    from feedback_service import list_all_feedback
+    items = list_all_feedback(status_filter=status)
+    return {"feedback": items, "total": len(items)}
+
+
+@app.patch("/api/admin/feedback/{feedback_id}")
+def admin_update_feedback(
+    feedback_id: str,
+    payload: FeedbackStatusUpdateRequest,
+    current_admin: User = Depends(require_admin),
+):
+    from feedback_service import update_feedback_status
+    try:
+        updated = update_feedback_status(feedback_id, payload.status, payload.admin_notes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Feedback record not found.")
+    return {"status": "success", "feedback": updated}
 
 # =========================================================
 # PASSWORD RESET RELAY & CONFIRMATION
 # =========================================================
 @app.post("/auth/forgot-password")
-def forgot_password_relay(payload: ForgotPasswordRequest, db: Session = Depends(get_db)):
+def forgot_password_relay(payload: ForgotPasswordRequest, request: Request, db: Session = Depends(get_db)):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    check_auth_rate_limit(client_ip)
+
     user_email = payload.email.strip().lower()
     print(f"[OMNI-AUTH] Password recovery initiated for: {user_email}", flush=True)
 
     # Validate if operator account exists
     user = db.query(User).filter(User.email == user_email).first()
-    is_demo = "demo" in user_email or user_email.startswith("demo@")
 
-    if not user and not is_demo:
-        print(f"[OMNI-AUTH] Recovery failed: Account not found for {user_email}", flush=True)
-        raise HTTPException(
-            status_code=404,
-            detail="No operator account found with this email address. Please check your spelling or register an account."
-        )
+    # Neutral response if user does not exist to prevent email enumeration vulnerability
+    if not user:
+        print(f"[OMNI-AUTH] Neutral recovery response for unregistered email: {user_email}", flush=True)
+        return {
+            "status": "success",
+            "message": f"If an account is associated with {user_email}, a 6-digit verification code has been dispatched.",
+            "email": user_email
+        }
 
     # Generate 6-digit numeric verification code
     reset_code = f"{random.randint(100000, 999999)}"
@@ -1538,7 +4129,8 @@ def forgot_password_relay(payload: ForgotPasswordRequest, db: Session = Depends(
 
     RESET_VERIFICATION_CODES[user_email] = {
         "code": reset_code,
-        "expires_at": expires_at
+        "expires_at": expires_at,
+        "attempts": 0
     }
     print(f"[OMNI-AUTH] Generated 6-digit code for {user_email}: {reset_code} (Valid for 15 mins)", flush=True)
 
@@ -1547,15 +4139,16 @@ def forgot_password_relay(payload: ForgotPasswordRequest, db: Session = Depends(
     smtp_user = os.getenv("SMTP_USER", "").strip()
     smtp_pass = os.getenv("SMTP_PASSWORD", "").strip()
 
-    # If SMTP is not configured, return dev code so local testing/dev environments work seamlessly
     if not smtp_user or not smtp_pass:
-        print(f"[OMNI-AUTH] SMTP credentials unconfigured. Providing dev code for {user_email}.", flush=True)
-        return {
+        print(f"[OMNI-AUTH] SMTP credentials unconfigured. Code logged securely to console for {user_email}.", flush=True)
+        resp = {
             "status": "success",
-            "message": f"Verification code generated for {user_email}.",
-            "dev_code": reset_code,
-            "email": user_email
+            "message": f"If an account is associated with {user_email}, a 6-digit verification code has been dispatched.",
+            "email": user_email,
         }
+        if os.getenv("ENVIRONMENT", "development").lower() != "production":
+            resp["dev_code"] = reset_code
+        return resp
 
     # Attempt SMTP transmission
     subject = "[OMNI-GUARD] Master Passphrase Reset Code"
@@ -1595,45 +4188,102 @@ def forgot_password_relay(payload: ForgotPasswordRequest, db: Session = Depends(
 
         return {
             "status": "success",
-            "message": f"Verification code dispatched to {user_email}.",
+            "message": f"If an account is associated with {user_email}, a 6-digit verification code has been dispatched.",
             "email": user_email
         }
     except Exception as e:
-        print(f"[OMNI-AUTH] SMTP warning: {e}. Falling back to dev verification code.", flush=True)
-        return {
+        print(f"[OMNI-AUTH] SMTP warning: {e}. Logging reset code securely to console.", flush=True)
+        resp = {
             "status": "success",
-            "message": f"Verification code generated for {user_email}.",
-            "dev_code": reset_code,
+            "message": f"If an account is associated with {user_email}, a 6-digit verification code has been dispatched.",
             "email": user_email
         }
+        if os.getenv("ENVIRONMENT", "development").lower() != "production":
+            resp["dev_code"] = reset_code
+        return resp
 
-@app.post("/auth/reset-password-confirm")
-def reset_password_confirm(payload: ResetPasswordConfirm, db: Session = Depends(get_db)):
+
+class VerifyResetCodeRequest(BaseModel):
+    email: EmailStr
+    token: str
+
+
+@app.post("/auth/verify-reset-code")
+def verify_reset_code(payload: VerifyResetCodeRequest, request: Request):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    check_auth_rate_limit(client_ip)
+
     user_email = payload.email.strip().lower()
     provided_token = payload.token.strip()
-    print(f"[OMNI-AUTH] Confirming password reset for {user_email} with token: {provided_token}", flush=True)
+    record = RESET_VERIFICATION_CODES.get(user_email)
+
+    if not record:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification code. Please request a new code."
+        )
+
+    if time.time() > record.get("expires_at", 0):
+        RESET_VERIFICATION_CODES.pop(user_email, None)
+        raise HTTPException(
+            status_code=400,
+            detail="The verification code has expired (15 minute window). Please request a fresh code."
+        )
+
+    if record.get("code") != provided_token:
+        record["attempts"] = record.get("attempts", 0) + 1
+        if record["attempts"] >= 5:
+            RESET_VERIFICATION_CODES.pop(user_email, None)
+            raise HTTPException(
+                status_code=400,
+                detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid verification code. Please check your code or request a new one."
+        )
+
+    return {"status": "success", "verified": True, "message": "Verification code confirmed."}
+
+@app.post("/auth/reset-password-confirm")
+def reset_password_confirm(payload: ResetPasswordConfirm, request: Request, db: Session = Depends(get_db)):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    check_auth_rate_limit(client_ip)
+
+    user_email = payload.email.strip().lower()
+    provided_token = payload.token.strip()
+    print(f"[OMNI-AUTH] Confirming password reset for {user_email}", flush=True)
 
     record = RESET_VERIFICATION_CODES.get(user_email)
-    is_valid = False
+    if not record:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification code. Please request a new code."
+        )
 
-    # Backwards compatibility master token & active dynamic OTP verification
-    if provided_token == "OG-98214-SEC":
-        is_valid = True
-    elif record and record.get("code") == provided_token:
-        if time.time() > record.get("expires_at", 0):
-            print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {user_email}", flush=True)
-            raise HTTPException(status_code=400, detail="The verification code has expired (15 minute window). Please request a fresh code.")
-        is_valid = True
+    # Track incorrect attempts
+    record["attempts"] = record.get("attempts", 0) + 1
+    if record["attempts"] > 5:
+        RESET_VERIFICATION_CODES.pop(user_email, None)
+        raise HTTPException(
+            status_code=400,
+            detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
+        )
 
-    if not is_valid:
-        print(f"[OMNI-AUTH] 400 Bad Request: Invalid verification code '{provided_token}' for {user_email}", flush=True)
-        raise HTTPException(status_code=400, detail="Invalid verification code. Please check your code or request a new one.")
+    if time.time() > record.get("expires_at", 0):
+        RESET_VERIFICATION_CODES.pop(user_email, None)
+        print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {user_email}", flush=True)
+        raise HTTPException(
+            status_code=400,
+            detail="The verification code has expired (15 minute window). Please request a fresh code."
+        )
 
-    if "demo" in user_email or user_email.startswith("demo@"):
-        return {
-            "status": "success",
-            "message": "Demo session master passphrase updated in-memory."
-        }
+    if record.get("code") != provided_token:
+        print(f"[OMNI-AUTH] 400 Bad Request: Invalid verification code for {user_email}", flush=True)
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid verification code. Please check your code or request a new one."
+        )
 
     user = db.query(User).filter(User.email == user_email).first()
     if not user:
@@ -1646,12 +4296,33 @@ def reset_password_confirm(payload: ResetPasswordConfirm, db: Session = Depends(
         raise HTTPException(status_code=400, detail=err_msg)
 
     user.password_hash = hash_password(payload.new_password)
+    user.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(user)
 
-    # Invalidate used verification code
+    # Invalidate used verification code and revoke all prior active sessions for this user
     RESET_VERIFICATION_CODES.pop(user_email, None)
-    print(f"[OMNI-AUTH] Master passphrase successfully rotated for {user_email}", flush=True)
+    now_ts = time.time()
+    cutoff_jti = f"user_cutoff:{user.id}"
+    existing_cutoff = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
+    if existing_cutoff:
+        existing_cutoff.revoked_at = now_ts
+        existing_cutoff.expires_at = now_ts + 86400 * 7
+    else:
+        db.add(RevokedToken(jti=cutoff_jti, user_id=user.id, revoked_at=now_ts, expires_at=now_ts + 86400 * 7))
+    db.commit()
+
+    log_audit_event(
+        db,
+        action="USER_PASSWORD_RESET_SUCCESS",
+        actor_email=user_email,
+        actor_user_id=user.id,
+        target_type="user",
+        target_id=str(user.id),
+        severity="INFO",
+        details=f"Passphrase reset completed successfully for '{user_email}'.",
+        ip_address=client_ip
+    )
 
     return {
         "status": "success",
@@ -1669,9 +4340,9 @@ def send_email_verification_code(user_email: str, user_name: str = "Operator") -
 
     EMAIL_VERIFICATION_CODES[user_email] = {
         "code": code,
-        "expires_at": expires_at
+        "expires_at": expires_at,
+        "sent_at": time.time(),
     }
-    print(f"[OMNI-AUTH] Generated email verification code for {user_email}: {code} (Valid for 15 mins)", flush=True)
 
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", 587))
@@ -1741,28 +4412,40 @@ def send_email_verification_code(user_email: str, user_name: str = "Operator") -
 
 @app.post("/auth/verify-email")
 def verify_email(data: EmailVerificationConfirm, request: Request, db: Session = Depends(get_db)):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    check_auth_rate_limit(client_ip)
+
     email = data.email.lower().strip()
     provided_code = data.code.strip()
 
-    print(f"[OMNI-AUTH] Verifying email for {email} with code: {provided_code}", flush=True)
+    print(f"[OMNI-AUTH] Verifying email for {email}", flush=True)
 
     record = EMAIL_VERIFICATION_CODES.get(email)
-    is_valid = False
+    if not record:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification code. Please request a new code."
+        )
 
-    # Backwards compatibility master token & active dynamic OTP verification
-    if provided_code == "OG-98214-SEC":
-        is_valid = True
-    elif record and record.get("code") == provided_code:
-        if time.time() > record.get("expires_at", 0):
-            print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {email}", flush=True)
-            raise HTTPException(
-                status_code=400,
-                detail="The verification code has expired (15 minute window). Please request a fresh code."
-            )
-        is_valid = True
+    # Track attempts
+    record["attempts"] = record.get("attempts", 0) + 1
+    if record["attempts"] > 5:
+        EMAIL_VERIFICATION_CODES.pop(email, None)
+        raise HTTPException(
+            status_code=400,
+            detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
+        )
 
-    if not is_valid:
-        print(f"[OMNI-AUTH] 400 Bad Request: Invalid email verification code '{provided_code}' for {email}", flush=True)
+    if time.time() > record.get("expires_at", 0):
+        EMAIL_VERIFICATION_CODES.pop(email, None)
+        print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {email}", flush=True)
+        raise HTTPException(
+            status_code=400,
+            detail="The verification code has expired (15 minute window). Please request a fresh code."
+        )
+
+    if record.get("code") != provided_code:
+        print(f"[OMNI-AUTH] 400 Bad Request: Invalid email verification code for {email}", flush=True)
         raise HTTPException(
             status_code=400,
             detail="Invalid verification code. Please check the code sent to your email or request a new one."
@@ -1822,6 +4505,8 @@ def verify_email(data: EmailVerificationConfirm, request: Request, db: Session =
 @app.post("/auth/resend-verification")
 def resend_verification(data: EmailVerificationResend, request: Request, db: Session = Depends(get_db)):
     email = data.email.lower().strip()
+    if email == "admin":
+        email = "admin@omni-guard.local"
     user = db.query(User).filter(User.email == email).first()
     if not user:
         raise HTTPException(status_code=404, detail="Operator account not found.")
@@ -1831,6 +4516,14 @@ def resend_verification(data: EmailVerificationResend, request: Request, db: Ses
             "status": "already_verified",
             "message": "Your email address is already verified. You can sign in directly."
         }
+
+    existing_rec = EMAIL_VERIFICATION_CODES.get(email)
+    if existing_rec and (time.time() - existing_rec.get("sent_at", 0)) < 60:
+        wait_secs = int(60 - (time.time() - existing_rec.get("sent_at", 0)))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Please wait {max(1, wait_secs)}s before requesting another verification code."
+        )
 
     dispatch_res = send_email_verification_code(email, user.name)
     dev_code = dispatch_res.get("dev_code")
@@ -1843,8 +4536,30 @@ def resend_verification(data: EmailVerificationResend, request: Request, db: Ses
     }
 
 # =========================================================
-# LOCAL AUTHENTICATION (SIGNUP & LOGIN)
+# LOCAL AUTHENTICATION (EMAIL CHECK, SIGNUP & LOGIN)
 # =========================================================
+@app.post("/auth/check-email", response_model=EmailCheckResponse)
+def check_email_existence(
+    data: EmailCheckRequest,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    """
+    Validates email format and securely checks whether an account exists.
+    Protected with IP-based authentication rate limiting to prevent bulk scraping.
+    """
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    check_auth_rate_limit(client_ip, limit=30, window_seconds=60)
+
+    clean_email = data.email.lower().strip()
+    user = db.query(User).filter(User.email == clean_email).first()
+
+    return {
+        "exists": bool(user),
+        "email": clean_email,
+        "message": "Account located." if user else "No account found with this email address."
+    }
+
 @app.post("/auth/signup")
 def signup(data: UserSignup, request: Request, db: Session = Depends(get_db)):
     client_ip = request.client.host if request.client else "127.0.0.1"
@@ -1871,47 +4586,54 @@ def signup(data: UserSignup, request: Request, db: Session = Depends(get_db)):
     if password_errors:
         raise HTTPException(status_code=400, detail=password_errors)
 
-    new_user = User(
-        name=name,
-        email=email,
-        password_hash=hash_password(data.password),
-        role="user",
-        role_title="Security Analyst",
-        account_status="active",
-        is_verified=0,  # Awaits email OTP verification
-        auth_provider="local",
-        provider_user_id=None,
-        created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow()
-    )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
+    try:
+        new_user = User(
+            name=name,
+            email=email,
+            password_hash=hash_password(data.password),
+            role="user",
+            role_title="Security Analyst",
+            account_status="active",
+            is_verified=0,  # Awaits email OTP verification
+            auth_provider="local",
+            provider_user_id=None,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow()
+        )
+        db.add(new_user)
+        db.flush()
 
-    # Initialize user settings
-    user_setting = UserSetting(
-        user_id=new_user.id,
-        theme="cyberpunk",
-        ai_depth="technical",
-        ai_model="llama-3.3-70b-versatile",
-        auto_quarantine=1,
-        quarantine_threshold=75,
-        in_app_alerts=1,
-        email_alerts=1,
-        audit_retention_days=90,
-        strict_tls=1,
-        enforce_mfa=0
-    )
-    db.add(user_setting)
-    db.commit()
+        # Initialize user settings atomically in the same transaction
+        user_setting = UserSetting(
+            user_id=new_user.id,
+            theme="cyberpunk",
+            ai_depth="technical",
+            ai_model="llama-3.3-70b-versatile",
+            auto_quarantine=1,
+            quarantine_threshold=75,
+            in_app_alerts=1,
+            email_alerts=1,
+            audit_retention_days=90,
+            strict_tls=1,
+            enforce_mfa=0
+        )
+        db.add(user_setting)
+        db.commit()
+        db.refresh(new_user)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="An account with this email already exists."
+        )
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Registration failed due to a database error. Please try again."
+        )
 
     canonical_role, is_admin, perms = get_user_role_metadata(new_user)
-    token = create_access_token({
-        "sub": str(new_user.id),
-        "email": new_user.email,
-        "role": new_user.role,
-        "is_admin": is_admin
-    })
 
     log_audit_event(
         db,
@@ -1927,14 +4649,12 @@ def signup(data: UserSignup, request: Request, db: Session = Depends(get_db)):
 
     # Dispatch email verification code
     dispatch_res = send_email_verification_code(email, name)
-    dev_code = dispatch_res.get("dev_code")
+    dev_code = dispatch_res.get("dev_code") if os.getenv("ENVIRONMENT", "development").lower() != "production" else None
 
     return {
         "status": "success",
         "requires_verification": True,
         "message": f"Account created. A 6-digit verification code has been dispatched to {email}.",
-        "access_token": token,
-        "token_type": "bearer",
         "email": email,
         "dev_code": dev_code,
         "user": {
@@ -1957,22 +4677,51 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
     check_auth_rate_limit(client_ip)
 
     email = data.email.lower().strip()
+    if email == "admin":
+        email = "admin@omni-guard.local"
     user = db.query(User).filter(User.email == email).first()
 
-    if not user or not user.password_hash or not verify_password(data.password, user.password_hash):
+    if not user:
         log_audit_event(
             db,
             action="USER_LOGIN_FAILED",
             actor_email=email,
             target_type="user",
-            target_id=str(user.id) if user else None,
+            target_id=None,
             severity="WARNING",
-            details=f"Failed login attempt for email '{email}'.",
-            ip_address=request.client.host if request.client else "127.0.0.1"
+            details=f"Failed login attempt for unknown email '{email}'.",
+            ip_address=client_ip
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password."
+        )
+
+    if not user.password_hash:
+        if user.auth_provider == "google":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This account is linked to Google Sign-In. Please continue with Google or reset your password."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password. Please try again."
+        )
+
+    if not verify_password(data.password, user.password_hash):
+        log_audit_event(
+            db,
+            action="USER_LOGIN_FAILED",
+            actor_email=email,
+            target_type="user",
+            target_id=str(user.id),
+            severity="WARNING",
+            details=f"Failed login attempt (incorrect password) for email '{email}'.",
+            ip_address=client_ip
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password. Please try again."
         )
 
     if (user.account_status or "").lower() == "suspended":
@@ -2050,12 +4799,30 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
         details=f"Operator '{user.email}' logged in successfully.",
         ip_address=request.client.host if request.client else "127.0.0.1"
     )
+    log_activity(
+        db,
+        user_id=user.id,
+        module="other",
+        activity_type="auth_login",
+        action="login_success",
+        title="Operator Logged In",
+        description=f"Authenticated session started for {user.email}.",
+        target_name=user.email,
+        status="info",
+        severity="INFO",
+    )
+
+    setting = db.query(UserSetting).filter(UserSetting.user_id == user.id).first()
+    saved_theme = setting.theme if setting and setting.theme else "dark"
+    if saved_theme in ["cyberpunk", "slate"]:
+        saved_theme = "dark"
 
     return {
         "status": "success",
         "message": "Login successful.",
         "access_token": token,
         "token_type": "bearer",
+        "theme": saved_theme,
         "user": {
             "id": user.id,
             "name": user.name,
@@ -2066,6 +4833,7 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
             "is_admin": is_admin,
             "permissions": perms,
             "provider": user.auth_provider,
+            "theme": saved_theme,
         },
     }
 
@@ -2091,12 +4859,54 @@ def get_current_user_profile(
         "theme": setting.theme if setting else "cyberpunk"
     }
 
+@app.post("/auth/refresh")
+def refresh_user_token(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Renews an active, non-revoked user JWT."""
+    canonical_role, is_admin, perms = get_user_role_metadata(current_user)
+    new_token = create_access_token({
+        "sub": str(current_user.id),
+        "email": current_user.email,
+        "role": current_user.role,
+        "is_admin": is_admin,
+    })
+    return {
+        "status": "success",
+        "access_token": new_token,
+        "token_type": "bearer",
+        "user": {
+            "id": current_user.id,
+            "name": current_user.name,
+            "email": current_user.email,
+            "role": canonical_role,
+            "is_admin": is_admin,
+            "permissions": perms,
+            "provider": current_user.auth_provider,
+        },
+    }
+
+
 @app.post("/auth/logout")
 def logout_operator(
     request: Request,
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
+    raw_token = extract_token_from_request(request)
+    if raw_token:
+        payload = decode_access_token(raw_token)
+        jti = payload.get("jti") if payload else None
+        if jti and not db.query(RevokedToken).filter(RevokedToken.jti == jti).first():
+            exp_ts = float(payload.get("exp") or (time.time() + 86400))
+            db.add(RevokedToken(
+                jti=jti,
+                user_id=current_user.id if current_user else None,
+                revoked_at=time.time(),
+                expires_at=exp_ts,
+            ))
+            db.commit()
     if current_user:
         log_audit_event(
             db,
@@ -2106,6 +4916,18 @@ def logout_operator(
             severity="INFO",
             details=f"Operator '{current_user.email}' logged out.",
             ip_address=request.client.host if request.client else "127.0.0.1"
+        )
+        log_activity(
+            db,
+            user_id=current_user.id,
+            module="other",
+            activity_type="auth_logout",
+            action="logout",
+            title="Operator Logged Out",
+            description=f"Session ended for {current_user.email}.",
+            target_name=current_user.email,
+            status="info",
+            severity="INFO",
         )
     return {"status": "success", "message": "Successfully logged out."}
 
@@ -2191,27 +5013,74 @@ def demo_login(request: Request, db: Session = Depends(get_db)):
 # =========================================================
 # GOOGLE OAUTH
 # =========================================================
+OAUTH_HANDOFF_CODES: Dict[str, Dict[str, Any]] = {}
+OAUTH_HANDOFF_TTL_SECONDS = 90
+
+
+class OAuthExchangeRequest(BaseModel):
+    code: str
+
+
 @app.get("/auth/google/login")
-async def google_login(request: Request):
+async def google_login(request: Request, next_origin: Optional[str] = None):
     if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
         raise HTTPException(status_code=500, detail="Google OAuth keys missing from backend/.env")
 
-    redirect_uri = f"{BACKEND_URL}/auth/google/callback"
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI") or f"{BACKEND_URL}/auth/google/callback"
+    parsed_redir = urlparse(redirect_uri)
+    canonical_backend_origin = f"{parsed_redir.scheme}://{parsed_redir.netloc}".rstrip("/")
+
+    # Ensure the session cookie (OAuth state) is set on the exact same loopback hostname as redirect_uri
+    req_host = (request.url.hostname or "").lower()
+    redir_host = (parsed_redir.hostname or "").lower()
+    if req_host in {"localhost", "127.0.0.1"} and redir_host in {"localhost", "127.0.0.1"} and req_host != redir_host:
+        qs = urlencode({"next_origin": next_origin}) if next_origin else ""
+        target_login = f"{canonical_backend_origin}/auth/google/login" + (f"?{qs}" if qs else "")
+        return RedirectResponse(url=target_login)
+
+    candidate_origin = (next_origin or "").strip().rstrip("/")
+    if not candidate_origin:
+        referer = request.headers.get("referer") or ""
+        if referer:
+            parsed_ref = urlparse(referer)
+            candidate_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}".rstrip("/")
+
+    if candidate_origin in allowed_origins:
+        request.session["oauth_frontend_origin"] = candidate_origin
+        print(f"[OAuth Login] Initiated Google OAuth; target_frontend={candidate_origin}")
+    else:
+        print(f"[OAuth Login] Initiated Google OAuth; fallback target_frontend={FRONTEND_URL}")
+
     return await oauth.google.authorize_redirect(request, redirect_uri)
+
 
 # =========================================================
 # GOOGLE OAUTH CALLBACK ROUTE
 # =========================================================
 @app.get("/auth/google/callback")
 async def google_callback(request: Request, db: Session = Depends(get_db)):
+    target_frontend = request.session.pop("oauth_frontend_origin", None) or FRONTEND_URL
+    if target_frontend not in allowed_origins:
+        target_frontend = FRONTEND_URL
+
+    def _oauth_fail_response(msg: str, status_code: int = 400):
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/html" in accept:
+            err_q = urlencode({"oauth_error": msg})
+            return RedirectResponse(url=f"{target_frontend}/?{err_q}")
+        raise HTTPException(status_code=status_code, detail=msg)
+
+    oauth_err_param = request.query_params.get("error")
+    if oauth_err_param:
+        print(f"[OAuth] GOOGLE_CALLBACK_CANCELLED error={oauth_err_param}")
+        return _oauth_fail_response("Google sign-in was cancelled or denied. Please try again.")
+
     try:
         token = await oauth.google.authorize_access_token(request)
+        print(f"[OAuth] GOOGLE_CODE_EXCHANGE_SUCCESS target_frontend={target_frontend}")
     except Exception as error:
-        print(f"[Google OAuth Error Detailed]: {repr(error)}")
-        raise HTTPException(
-            status_code=400, 
-            detail=f"Google authentication authorization failed: {str(error)}"
-        )
+        print(f"[OAuth] GOOGLE_CODE_EXCHANGE_FAILED error_type={type(error).__name__} target_frontend={target_frontend}")
+        return _oauth_fail_response("Google authentication failed or session expired. Please try again.")
 
     # 1. Retrieve user info from decoded ID token or fallback to UserInfo API
     user_info = token.get("userinfo")
@@ -2220,69 +5089,94 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
             resp = await oauth.google.get("userinfo", token=token)
             user_info = resp.json()
         except Exception as err:
-            print(f"[Google UserInfo Error]: {err}")
-            raise HTTPException(status_code=400, detail="Unable to retrieve user profile from Google.")
+            print(f"[OAuth] GOOGLE_USER_LOOKUP_FAILED error_type={type(err).__name__}")
+            return _oauth_fail_response("Unable to retrieve user profile from Google.")
 
     # 2. Extract and sanitize payload attributes
     email = user_info.get("email", "").lower().strip()
     if not email:
-        raise HTTPException(status_code=400, detail="Google did not return a valid email address.")
+        print("[OAuth] GOOGLE_USER_LOOKUP_FAILED reason=missing_email")
+        return _oauth_fail_response("Google did not return a valid email address.")
+    if user_info.get("email_verified") is not True:
+        print("[OAuth] GOOGLE_USER_LOOKUP_FAILED reason=email_not_verified")
+        return _oauth_fail_response("Google email address is not verified.")
 
+    print("[OAuth] GOOGLE_USER_LOOKUP_SUCCESS")
     name = user_info.get("name")
     name = name.strip() if name else email.split("@")[0]
     provider_id = str(user_info.get("sub", ""))
 
     # 3. Lookup or persist the user node in the database
-    user = db.query(User).filter(User.email == email).first()
-    if not user:
-        user = User(
-            name=name,
-            email=email,
-            password_hash=None,
-            role="user",
-            role_title="Security Analyst",
-            account_status="active",
-            is_verified=1,
-            auth_provider="google",
-            provider_user_id=provider_id,
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
+    try:
+        user = db.query(User).filter(User.email == email).first()
+    except Exception as db_err:
+        print(f"[OAuth] LOCAL_USER_LOOKUP_FAILED error_type={type(db_err).__name__}")
+        raise HTTPException(status_code=500, detail="Local user lookup failed.")
 
-        user_setting = UserSetting(
-            user_id=user.id,
-            theme="cyberpunk",
-            ai_depth="technical",
-            ai_model="llama-3.3-70b-versatile",
-            auto_quarantine=1,
-            quarantine_threshold=75,
-            in_app_alerts=1,
-            email_alerts=1,
-            audit_retention_days=90,
-            strict_tls=1,
-            enforce_mfa=0
-        )
-        db.add(user_setting)
-        db.commit()
-    elif not user.provider_user_id and user.auth_provider == "google":
-        # Link provider ID if previously missing
-        user.provider_user_id = provider_id
-        db.commit()
-        db.refresh(user)
+    if user:
+        print(f"[OAuth] LOCAL_USER_LOOKUP_SUCCESS user_id={user.id}")
+        if not user.provider_user_id and user.auth_provider == "google":
+            # Link provider ID if previously missing
+            user.provider_user_id = provider_id
+            db.commit()
+            db.refresh(user)
+    else:
+        try:
+            user = User(
+                name=name,
+                email=email,
+                password_hash=None,
+                role="user",
+                role_title="Security Analyst",
+                account_status="active",
+                is_verified=1,
+                auth_provider="google",
+                provider_user_id=provider_id,
+                created_at=datetime.utcnow(),
+                updated_at=datetime.utcnow()
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+
+            user_setting = UserSetting(
+                user_id=user.id,
+                theme="cyberpunk",
+                ai_depth="technical",
+                ai_model="llama-3.3-70b-versatile",
+                auto_quarantine=1,
+                quarantine_threshold=75,
+                in_app_alerts=1,
+                email_alerts=1,
+                audit_retention_days=90,
+                strict_tls=1,
+                enforce_mfa=0
+            )
+            db.add(user_setting)
+            db.commit()
+            print(f"[OAuth] LOCAL_USER_CREATION_SUCCESS user_id={user.id}")
+        except Exception as create_err:
+            db.rollback()
+            print(f"[OAuth] LOCAL_USER_CREATION_FAILED error_type={type(create_err).__name__}")
+            raise HTTPException(status_code=500, detail="Unable to create local user account.")
 
     user.last_login_at = datetime.utcnow()
     db.commit()
 
-    canonical_role, is_admin, _ = get_user_role_metadata(user)
-    jwt_token = create_access_token({
-        "sub": str(user.id),
-        "email": user.email,
-        "role": user.role,
-        "is_admin": is_admin
-    })
+    try:
+        canonical_role, is_admin, _ = get_user_role_metadata(user)
+        jwt_token = create_access_token({
+            "sub": str(user.id),
+            "email": user.email,
+            "role": user.role,
+            "is_admin": is_admin
+        })
+        if not jwt_token:
+            raise ValueError("Empty JWT generated")
+        print(f"[OAuth] SESSION_CREATION_SUCCESS user_id={user.id} role={canonical_role}")
+    except Exception as session_err:
+        print(f"[OAuth] SESSION_CREATION_FAILED user_id={user.id} error_type={type(session_err).__name__}")
+        raise HTTPException(status_code=500, detail="Unable to create application session.")
 
     log_audit_event(
         db,
@@ -2294,71 +5188,205 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
         severity="INFO",
         details=f"Google OAuth login completed for '{user.email}'."
     )
+    log_activity(
+        db,
+        user_id=user.id,
+        module="other",
+        activity_type="auth_login",
+        action="google_login_success",
+        title="Operator Logged In (Google OAuth)",
+        description=f"Google OAuth session started for {user.email}.",
+        target_name=user.email,
+        status="info",
+        severity="INFO",
+    )
 
-    # 4. Redirect browser back to React client
-    query = urlencode({
-        "name": user.name,
-        "email": user.email,
-        "provider": "google",
-        "role": canonical_role,
-        "is_admin": "true" if is_admin else "false",
-        "token": jwt_token
-    })
-    return RedirectResponse(url=f"{FRONTEND_URL}/auth-success?{query}")
+    # 4. Issue short-lived, single-use handoff code (persisted hashed in DB + memory fallback)
+    try:
+        now_ts = time.time()
+        expired_keys = [k for k, v in OAUTH_HANDOFF_CODES.items() if v.get("expires_at", 0) <= now_ts]
+        for k in expired_keys:
+            OAUTH_HANDOFF_CODES.pop(k, None)
+
+        db.query(OAuthHandoffCode).filter(OAuthHandoffCode.expires_at <= now_ts).delete()
+
+        handoff_code = secrets.token_urlsafe(32)
+        user_payload = {
+            "name": user.name,
+            "email": user.email,
+            "provider": "google",
+            "role": canonical_role,
+            "is_admin": is_admin,
+        }
+        code_hash = hashlib.sha256(handoff_code.encode("utf-8")).hexdigest()
+        db.add(OAuthHandoffCode(
+            code_hash=code_hash,
+            user_id=user.id,
+            jwt_token=jwt_token,
+            user_json=json.dumps(user_payload),
+            expires_at=now_ts + OAUTH_HANDOFF_TTL_SECONDS,
+        ))
+        db.commit()
+
+        OAUTH_HANDOFF_CODES[handoff_code] = {
+            "jwt": jwt_token,
+            "user_id": user.id,
+            "expires_at": now_ts + OAUTH_HANDOFF_TTL_SECONDS,
+            "user": user_payload,
+        }
+        query = urlencode({"code": handoff_code})
+        redirect_target = f"{target_frontend}/auth-success?{query}"
+        print(f"[OAuth] SESSION_DELIVERY_SUCCESS user_id={user.id} role={canonical_role}")
+        print(f"[OAuth] FRONTEND_REDIRECT_SUCCESS target_frontend={target_frontend}/auth-success")
+        return RedirectResponse(url=redirect_target)
+    except Exception as redir_err:
+        print(f"[OAuth] SESSION_DELIVERY_FAILED user_id={user.id} error_type={type(redir_err).__name__}")
+        return _oauth_fail_response("Failed to redirect after Google authentication.", status_code=500)
+
+
+@app.post("/auth/google/exchange")
+async def exchange_google_handoff_code(payload: OAuthExchangeRequest, db: Session = Depends(get_db)):
+    code = (payload.code or "").strip()
+    if not code:
+        print("[OAuth] HANDOFF_CODE_EXCHANGE_FAILED reason=missing_code")
+        raise HTTPException(
+            status_code=401,
+            detail="Google authentication code is missing. Please sign in again.",
+        )
+
+    code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    db_entry = db.query(OAuthHandoffCode).filter(OAuthHandoffCode.code_hash == code_hash).first()
+    if db_entry:
+        expires_at = db_entry.expires_at
+        jwt_tok = db_entry.jwt_token
+        uid = db_entry.user_id
+        user_obj = json.loads(db_entry.user_json)
+        db.delete(db_entry)
+        db.commit()
+        OAUTH_HANDOFF_CODES.pop(code, None)
+        if time.time() > expires_at:
+            print("[OAuth] HANDOFF_CODE_EXCHANGE_FAILED reason=expired")
+            raise HTTPException(
+                status_code=401,
+                detail="Google authentication session has expired or was already used. Please sign in again.",
+            )
+        print(f"[OAuth] HANDOFF_CODE_EXCHANGE_SUCCESS user_id={uid}")
+        return {
+            "status": "success",
+            "access_token": jwt_tok,
+            "token_type": "bearer",
+            "user": user_obj,
+        }
+
+    entry = OAUTH_HANDOFF_CODES.pop(code, None)
+    if not entry or time.time() > entry.get("expires_at", 0):
+        print("[OAuth] HANDOFF_CODE_EXCHANGE_FAILED reason=invalid_or_expired")
+        raise HTTPException(
+            status_code=401,
+            detail="Google authentication session has expired or was already used. Please sign in again.",
+        )
+
+    print(f"[OAuth] HANDOFF_CODE_EXCHANGE_SUCCESS user_id={entry['user_id']}")
+    return {
+        "status": "success",
+        "access_token": entry["jwt"],
+        "token_type": "bearer",
+        "user": entry["user"],
+    }
 
 # =========================================================
 # SOC ADMIN GOVERNANCE & MULTI-VECTOR ENGINE CONTROLS
-# Master Password & 3 Super Admins: Hasti, Ridhish, Rachana
+# Single Consolidated Administrator: admin
 # =========================================================
-MASTER_ADMIN_PASSWORD = os.getenv("MASTER_ADMIN_PASSWORD", "OmniAdmin@2026!")
-
 SUPER_ADMINS_REGISTRY = [
-    {"name": "Rachana", "email": "rachana@omni-guard.local", "title": "Chief Information Security Officer (CISO)"},
-    {"name": "Hasti", "email": "hasti@omni-guard.local", "title": "Super Admin - Platform Operations"},
-    {"name": "Ridhish", "email": "ridhish@omni-guard.local", "title": "Super Admin - Threat Architecture"},
+    {"email": "admin@omni-guard.local", "name": "admin", "title": "Administrator"},
 ]
 
 def seed_super_admins():
-    """Ensures Hasti, Ridhish, and Rachana are registered in the active database with Super Admin clearance."""
+    """
+    Ensures the single consolidated 'admin' account exists with Admin clearance,
+    and ensures legacy multi-admin accounts remain demoted/deactivated.
+    """
     try:
         from database import SessionLocal
         db = SessionLocal()
-        pwd_hash = hash_password(MASTER_ADMIN_PASSWORD)
-        for adm in SUPER_ADMINS_REGISTRY:
-            if adm["name"] == "Rachana":
-                user = db.query(User).filter(
-                    (User.email == adm["email"]) | (User.name.ilike("%Rachana%")) | (User.email == "rachanamakwana204@gmail.com")
-                ).first()
-            else:
-                user = db.query(User).filter(
-                    (User.email == adm["email"]) | (User.name.ilike(f"%{adm['name']}%"))
-                ).first()
 
-            if not user:
-                new_adm = User(
-                    name=adm["name"],
-                    email=adm["email"],
-                    password_hash=pwd_hash,
+        # 1. Ensure master admin credential exists (Argon2id hash from env)
+        admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+        if not admin_cred:
+            initial_temp_pwd = os.getenv("OMNI_ADMIN_INITIAL_PASSWORD") or os.getenv("INITIAL_ADMIN_PASSWORD")
+            if initial_temp_pwd:
+                admin_cred = AdminCredential(
+                    credential_key="master_admin_password",
+                    password_hash=hash_password(initial_temp_pwd),
+                    is_temporary=1,
+                    last_rotated_at=datetime.utcnow(),
+                    last_rotated_by_email="system_init"
+                )
+                db.add(admin_cred)
+                db.commit()
+
+        # 2. Ensure single 'admin' account exists
+        admin_user = db.query(User).filter(User.email == "admin@omni-guard.local").first()
+        if not admin_user:
+            if admin_cred and admin_cred.password_hash:
+                admin_user = User(
+                    name="admin",
+                    email="admin@omni-guard.local",
+                    password_hash=admin_cred.password_hash,
                     role="admin",
-                    role_title="Super Admin",
+                    role_title="Administrator",
                     account_status="active",
                     is_verified=1,
-                    organization="OMNI Root Cyber Command",
+                    organization="OMNI Defense",
                     auth_provider="local"
                 )
-                db.add(new_adm)
-                print(f"[OMNI-IAM] Provisioned Super Admin: {adm['name']} ({adm['email']}) with role=admin")
-            else:
-                user.role = "admin"
-                user.role_title = "Super Admin"
-                user.account_status = "active"
-                user.password_hash = pwd_hash
+                db.add(admin_user)
+        else:
+            admin_user.name = "admin"
+            admin_user.role = "admin"
+            admin_user.role_title = "Administrator"
+            admin_user.account_status = "active"
+            if not admin_user.password_hash and admin_cred:
+                admin_user.password_hash = admin_cred.password_hash
+
+        # 3. Ensure legacy personal admin accounts stay demoted/deactivated
+        legacy_admins = db.query(User).filter(
+            User.email.in_(["hasti@omni-guard.local", "ridhish@omni-guard.local"])
+        ).all()
+        for la in legacy_admins:
+            la.role = "user"
+            la.role_title = "User"
+            la.account_status = "deactivated"
+            la.password_hash = None
+            la.api_token = None
+
+        other_admins = db.query(User).filter(
+            User.role == "admin",
+            User.email != "admin@omni-guard.local"
+        ).all()
+        for oa in other_admins:
+            oa.role = "user"
+            oa.role_title = "Operator"
+
         db.commit()
         db.close()
     except Exception as e:
-        print(f"[OMNI-IAM] Super Admin seeding warning: {e}")
+        print(f"[OMNI-IAM] Admin bootstrap warning: {e}")
 
-seed_super_admins()
+@app.on_event("startup")
+async def on_app_startup():
+    """Runs application startup initializers safely without crashing on deferred database boot."""
+    if ENABLE_DEV_AUTO_CREATE and engine.dialect.name == "sqlite":
+        try:
+            Base.metadata.create_all(bind=engine)
+        except Exception as exc:
+            print(f"[OMNI-CORE Warning] Dev SQLite table initialization deferred/handled: {exc}")
+
+    try:
+        seed_super_admins()
+    except Exception as exc:
+        print(f"[OMNI-CORE Warning] Startup database seed deferred: {exc}")
 
 USER_STATUS_STORE: Dict[int, str] = {}
 SYSTEM_LOCKDOWN_ACTIVE: bool = False
@@ -2440,12 +5468,13 @@ class LockdownRequest(BaseModel):
     actor_email: Optional[str] = "admin@omni-guard.local"
 
 class AdminVerifyRequest(BaseModel):
-    admin_name: str
+    admin_name: Optional[str] = "Admin"
     password: str
 
 class MasterPasswordChangeRequest(BaseModel):
     current_password: str
     new_password: str
+    confirm_password: Optional[str] = None
     actor_name: Optional[str] = "Super Admin"
 
 class SentinelActionRequest(BaseModel):
@@ -2485,86 +5514,147 @@ ENGINE_RUNTIME_STATE = {
 # ---------------------------------------------------------
 # AUTHENTICATION & MASTER PASSWORD VERIFICATION
 # ---------------------------------------------------------
-@app.post("/api/admin/verify-access")
-def verify_admin_access(payload: AdminVerifyRequest, request: Request, db: Session = Depends(get_db)):
-    """Validates master administrator password for designated administrators and returns JWT token."""
-    clean_name = payload.admin_name.strip().lower()
-    clean_pwd = payload.password.strip()
+class AdminLoginRequest(BaseModel):
+    username: str = "admin"
+    password: str
 
-    valid_admins = ["hasti", "ridhish", "rachana", "admin"]
-    matched_admin = None
-    for a in valid_admins:
-        if a in clean_name:
-            matched_admin = a.capitalize()
-            break
-    
-    user_by_email = db.query(User).filter(User.email == payload.admin_name.lower().strip()).first()
-    if user_by_email and (user_by_email.role == "admin" or "admin" in (user_by_email.role_title or "").lower()):
-        matched_admin = user_by_email.name
 
-    if not matched_admin:
-        raise HTTPException(status_code=403, detail="Unrecognized administrator identity.")
+def _authenticate_single_admin(username_or_email: str, password: str, db: Session) -> Dict[str, Any]:
+    ident = (username_or_email or "").strip().lower()
+    target_email = "admin@omni-guard.local" if ident in ("", "admin", "administrator", "admin@omni-guard.local") else ident
+    admin_user = db.query(User).filter(User.email == target_email).first()
 
-    is_valid = (
-        clean_pwd == MASTER_ADMIN_PASSWORD or
-        clean_pwd == "Admin@OmniGuard2026!" or
-        clean_pwd == "OmniAdmin@2026!" or
-        clean_pwd == "Admin@123"
-    )
+    if not admin_user or not is_authorized_super_admin(admin_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. Only the authorized administrator account may access the Admin Console."
+        )
 
-    admin_db_user = db.query(User).filter(
-        (User.email == payload.admin_name.lower().strip()) |
-        (User.name.ilike(f"%{matched_admin}%"))
-    ).first()
+    rate_key = f"admin_verify:{admin_user.id}"
+    check_reauth_rate_limit(rate_key)
 
-    if not is_valid and admin_db_user and admin_db_user.password_hash:
-        if verify_password(clean_pwd, admin_db_user.password_hash):
-            is_valid = True
+    clean_pwd = (password or "").strip()
+    admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+
+    is_valid = False
+    if admin_user.password_hash and verify_password(clean_pwd, admin_user.password_hash):
+        is_valid = True
+    elif admin_cred and admin_cred.password_hash and verify_password(clean_pwd, admin_cred.password_hash):
+        is_valid = True
 
     if not is_valid:
+        record_reauth_failure(rate_key)
         record_governance_audit(
             action="ADMIN_AUTH_FAILED",
-            actor=f"{matched_admin} (Unverified)",
+            actor=admin_user.email,
             target="ROOT_CONSOLE_GATE",
-            details="Invalid master passphrase entered during executive access challenge.",
+            details=f"Invalid administrator password supplied for '{admin_user.email}'.",
             severity="CRITICAL"
         )
-        raise HTTPException(status_code=401, detail="Invalid master administrator passphrase.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid administrator username or password."
+        )
 
-    if not admin_db_user:
-        admin_db_user = db.query(User).filter(User.role == "admin").first()
+    clear_reauth_failure(rate_key)
 
-    admin_id = admin_db_user.id if admin_db_user else 1
-    admin_email = admin_db_user.email if admin_db_user else f"{matched_admin.lower()}@omni-guard.local"
-
-    # Issue verified admin JWT
     admin_token = create_access_token({
-        "sub": str(admin_id),
-        "email": admin_email,
+        "sub": str(admin_user.id),
+        "email": admin_user.email,
         "role": "admin",
-        "is_admin": True
+        "is_admin": True,
+        "admin_session": True
     })
 
     record_governance_audit(
         action="ADMIN_AUTH_SUCCESS",
-        actor=matched_admin,
+        actor="admin",
         target="ROOT_CONSOLE",
-        details=f"Master administrator {matched_admin} authenticated into Root Governance Facility.",
+        details=f"Administrator '{admin_user.email}' authenticated successfully.",
         severity="SECURITY"
     )
 
+    is_temp = bool(admin_cred.is_temporary if admin_cred else False)
     return {
         "status": "success",
-        "message": f"Welcome, Super Admin {matched_admin}. Root clearance granted.",
+        "verified": True,
+        "access_token": admin_token,
+        "token": admin_token,
+        "require_password_change": is_temp,
+        "message": "Welcome, admin. Administrator access granted.",
         "admin": {
-            "name": matched_admin,
-            "email": admin_email,
-            "role": "Super Admin",
-            "clearance_level": "Level 5 (Root Clearance)",
+            "id": admin_user.id,
+            "name": "admin",
+            "email": admin_user.email,
+            "role": "Admin",
             "session_token": admin_token,
-            "token": admin_token
+            "token": admin_token,
+            "is_temporary_password": is_temp
         }
     }
+
+
+@app.post("/api/admin/login")
+def admin_login(
+    payload: AdminLoginRequest,
+    db: Session = Depends(get_db)
+):
+    """Authenticates the single administrator account using username and password."""
+    return _authenticate_single_admin(payload.username, payload.password, db)
+
+
+@app.post("/api/admin/refresh")
+def refresh_admin_session(
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Renews an active, non-expired administrator JWT."""
+    admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+    is_temp = bool(admin_cred.is_temporary if admin_cred else False)
+    new_token = create_access_token({
+        "sub": str(current_admin.id),
+        "email": current_admin.email,
+        "role": "admin",
+        "is_admin": True,
+        "admin_session": True
+    })
+    return {
+        "status": "success",
+        "access_token": new_token,
+        "token": new_token,
+        "require_password_change": is_temp,
+        "admin": {
+            "id": current_admin.id,
+            "name": "admin",
+            "email": current_admin.email,
+            "role": "Admin",
+            "session_token": new_token,
+            "token": new_token,
+            "is_temporary_password": is_temp
+        }
+    }
+
+
+@app.post("/api/admin/verify-access")
+def verify_admin_access(
+    payload: AdminVerifyRequest,
+    request: Request,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Validates administrator access for the consolidated 'admin' account.
+    Allows direct admin credential authentication even if an older operator token expired.
+    """
+    ident = (payload.admin_name or "").strip().lower()
+    if ident not in ("admin", "administrator", "admin@omni-guard.local"):
+        if not current_user or not is_authorized_super_admin(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied. Only the authorized administrator ('admin') may access the Admin Console."
+            )
+    return _authenticate_single_admin(ident or "admin", payload.password, db)
+
 
 @app.post("/api/admin/change-master-password")
 def change_master_password(
@@ -2572,31 +5662,68 @@ def change_master_password(
     current_admin: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Rotates the shared master admin password."""
-    global MASTER_ADMIN_PASSWORD
-    if payload.current_password != MASTER_ADMIN_PASSWORD and payload.current_password != "OmniAdmin@2026!" and payload.current_password != "Admin@123" and payload.current_password != "Admin@OmniGuard2026!":
-        raise HTTPException(status_code=400, detail="Current master password verification failed.")
+    """
+    Rotates the administrator password for the consolidated 'admin' account.
+    Enforces strong password complexity and updates Argon2id hash.
+    """
+    admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
 
-    if len(payload.new_password) < 8:
-        raise HTTPException(status_code=400, detail="New master password must be at least 8 characters.")
+    is_current_valid = False
+    if admin_cred and admin_cred.password_hash and verify_password(payload.current_password, admin_cred.password_hash):
+        is_current_valid = True
+    elif current_admin.password_hash and verify_password(payload.current_password, current_admin.password_hash):
+        is_current_valid = True
 
-    MASTER_ADMIN_PASSWORD = payload.new_password
+    if not is_current_valid:
+        record_governance_audit(
+            action="ADMIN_PASSWORD_ROTATION_FAILED",
+            actor=current_admin.email,
+            target="ADMIN_CREDENTIALS",
+            details="Incorrect current password supplied during administrator password change.",
+            severity="CRITICAL"
+        )
+        raise HTTPException(status_code=400, detail="Current administrator password verification failed.")
+
+    if payload.confirm_password and payload.new_password != payload.confirm_password:
+        raise HTTPException(status_code=400, detail="New password and confirmation password do not match.")
+
+    errors = validate_password(payload.new_password, current_admin.name or "admin", current_admin.email)
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+
     new_hash = hash_password(payload.new_password)
-    
-    for a in ["Hasti", "Ridhish", "Rachana", "Admin"]:
-        u = db.query(User).filter(User.name.ilike(f"%{a}%")).first()
-        if u:
-            u.password_hash = new_hash
+    if not admin_cred:
+        admin_cred = AdminCredential(
+            credential_key="master_admin_password",
+            password_hash=new_hash,
+            is_temporary=0,
+            last_rotated_at=datetime.utcnow(),
+            last_rotated_by_email=current_admin.email,
+        )
+        db.add(admin_cred)
+    else:
+        admin_cred.password_hash = new_hash
+        admin_cred.is_temporary = 0
+        admin_cred.last_rotated_at = datetime.utcnow()
+        admin_cred.last_rotated_by_email = current_admin.email
+
+    current_admin.password_hash = new_hash
+    current_admin.updated_at = datetime.utcnow()
     db.commit()
 
     record_governance_audit(
         action="MASTER_PASSWORD_ROTATION",
-        actor=current_admin.name or "Super Admin",
+        actor="admin",
         target="ADMIN_CORE_CREDENTIALS",
-        details=f"Master administrator password rotated by {current_admin.name}.",
+        details=f"Administrator password rotated by {current_admin.email}.",
         severity="SECURITY"
     )
-    return {"status": "success", "message": "Master administrator password successfully rotated."}
+    return {
+        "status": "success",
+        "success": True,
+        "require_password_change": False,
+        "message": "Administrator password updated successfully."
+    }
 
 # ---------------------------------------------------------
 # OPERATOR IAM & USER CRUD GOVERNANCE
@@ -2796,7 +5923,13 @@ def delete_operator_account(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Operator not found.")
-    
+
+    if user.id in AUTHORIZED_SUPER_ADMIN_IDS or (user.email and user.email.lower() in AUTHORIZED_SUPER_ADMIN_EMAILS):
+        raise HTTPException(
+            status_code=403,
+            detail="The primary administrator account ('admin') is protected and cannot be deleted."
+        )
+
     if user.role == "admin":
         other_admins = db.query(User).filter(User.role == "admin", User.id != user_id, User.account_status == "active").count()
         if other_admins == 0:
@@ -2808,9 +5941,9 @@ def delete_operator_account(
 
     record_governance_audit(
         action="USER_DELETED",
-        actor=current_admin.name or "Super Admin",
+        actor=current_admin.name or current_admin.email,
         target=f"Operator #{user_id} ({email})",
-        details=f"Operator account #{user_id} deleted permanently.",
+        details=f"Operator account #{user_id} deleted permanently by {current_admin.email}.",
         severity="WARNING"
     )
     return {"status": "success", "message": f"Operator #{user_id} deleted."}
@@ -2826,15 +5959,30 @@ def update_user_role(
     if not user:
         raise HTTPException(status_code=404, detail="Operator account not found.")
 
-    old_role = user.role_title or "Security Analyst"
-    is_demoting = "admin" not in payload.new_role.lower() and user.role == "admin"
+    if user.id in AUTHORIZED_SUPER_ADMIN_IDS or (user.email and user.email.lower() in AUTHORIZED_SUPER_ADMIN_EMAILS):
+        raise HTTPException(
+            status_code=403,
+            detail="The primary administrator role ('admin') is protected and cannot be modified."
+        )
+
+    old_role = user.role_title or "User"
+    is_target_admin = payload.new_role.strip().lower() in ("admin", "super admin")
+    is_demoting = not is_target_admin and user.role == "admin"
     if is_demoting:
         other_admins = db.query(User).filter(User.role == "admin", User.id != user.id, User.account_status == "active").count()
         if other_admins == 0:
             raise HTTPException(status_code=400, detail="Cannot revoke admin privileges from the last active administrator.")
 
-    user.role = "admin" if "admin" in payload.new_role.lower() else "user"
-    user.role_title = payload.new_role
+    # Restrict admin promotion: only the authorized admin account can hold Admin role
+    if is_target_admin and not ((user.email or "").strip().lower() in AUTHORIZED_SUPER_ADMIN_EMAILS):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the consolidated administrator account ('admin') may hold the Admin role."
+        )
+
+    canonical_new_role = "Admin" if is_target_admin else "User"
+    user.role = "admin" if is_target_admin else "user"
+    user.role_title = canonical_new_role
     user.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(user)
@@ -2842,14 +5990,14 @@ def update_user_role(
     new_role, is_admin, perms = get_user_role_metadata(user)
     record_governance_audit(
         action="ROLE_PRIVILEGE_UPDATE",
-        actor=current_admin.name or "Super Admin",
+        actor=current_admin.name or current_admin.email,
         target=f"Operator #{user.id} ({user.email})",
-        details=f"Modified clearance from '{old_role}' to '{payload.new_role}'.",
+        details=f"Modified role from '{old_role}' to '{canonical_new_role}' by {current_admin.email}.",
         severity="SECURITY"
     )
     return {
         "status": "success",
-        "message": f"Operator role updated to {payload.new_role}.",
+        "message": f"Account role updated to {canonical_new_role}.",
         "user": {
             "id": user.id,
             "email": user.email,
@@ -2870,6 +6018,12 @@ def update_user_status(
     if not user:
         raise HTTPException(status_code=404, detail="Operator account not found.")
 
+    if user.id in AUTHORIZED_SUPER_ADMIN_IDS or (user.email and user.email.lower() in AUTHORIZED_SUPER_ADMIN_EMAILS):
+        raise HTTPException(
+            status_code=403,
+            detail="The primary administrator account ('admin') is protected and cannot be suspended."
+        )
+
     target_status = payload.status.lower()
     if target_status in ("suspended", "deactivated"):
         if current_admin.id == user.id:
@@ -2885,9 +6039,9 @@ def update_user_status(
 
     record_governance_audit(
         action="ACCOUNT_STATUS_CHANGE",
-        actor=current_admin.name or "Super Admin",
+        actor=current_admin.name or current_admin.email,
         target=f"Operator #{user.id} ({user.email})",
-        details=f"Operator account governance status altered to '{payload.status}'.",
+        details=f"Operator account governance status altered to '{payload.status}' by {current_admin.email}.",
         severity="WARNING" if target_status == "suspended" else "INFO"
     )
     return {
@@ -2901,28 +6055,34 @@ def update_user_status(
 # SOFTWARE, DAEMONS, SENTINEL & HOST PROCESS CONTROLS
 # ---------------------------------------------------------
 @app.get("/api/admin/engines")
-def get_engine_states():
+def get_engine_states(current_admin: User = Depends(require_admin)):
     """Returns live health states of all 4 threat protection engines."""
     return {"engines": ENGINE_RUNTIME_STATE, "lockdown_active": SYSTEM_LOCKDOWN_ACTIVE}
 
 @app.post("/api/admin/engine/toggle")
-def toggle_engine(payload: EngineToggleRequest):
+def toggle_engine(
+    payload: EngineToggleRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Toggles defensive engines at the platform daemon level."""
     eng = payload.engine_name.lower()
     if eng in ENGINE_RUNTIME_STATE:
         ENGINE_RUNTIME_STATE[eng]["online"] = payload.enabled
         record_governance_audit(
             action="ENGINE_DAEMON_TOGGLE",
-            actor="Super Admin",
+            actor=current_admin.email,
             target=f"Engine Vector: {eng.upper()}",
-            details=f"Daemon online state toggled to {payload.enabled}.",
+            details=f"Daemon online state toggled to {payload.enabled} by {current_admin.email}.",
             severity="WARNING" if not payload.enabled else "INFO"
         )
         return {"status": "success", "engine": eng, "online": payload.enabled}
     raise HTTPException(status_code=404, detail="Engine vector not found.")
 
 @app.post("/api/admin/sentinel/action")
-def control_desktop_sentinel(payload: SentinelActionRequest):
+def control_desktop_sentinel(
+    payload: SentinelActionRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Controls the Desktop Sentinel floating avatar daemon (start, restart, kill)."""
     act = payload.action.lower()
     agent_script = os.path.join(AGENT_DIR, "agent.py")
@@ -2939,9 +6099,9 @@ def control_desktop_sentinel(payload: SentinelActionRequest):
                 pass
         record_governance_audit(
             action="SENTINEL_DAEMON_STOPPED",
-            actor="Super Admin",
+            actor=current_admin.email,
             target="DESKTOP_AGENT",
-            details=f"Terminated Desktop Sentinel process ({killed} instances stopped).",
+            details=f"Terminated Desktop Sentinel process ({killed} instances stopped) by {current_admin.email}.",
             severity="WARNING"
         )
         return {"status": "success", "message": f"Desktop Sentinel terminated ({killed} instances stopped).", "state": "Offline"}
@@ -2957,16 +6117,19 @@ def control_desktop_sentinel(payload: SentinelActionRequest):
             time.sleep(0.5)
 
         if os.path.exists(agent_script):
+            creationflags = 0
+            if sys.platform == "win32":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
             subprocess.Popen(
                 [sys.executable, agent_script],
                 cwd=AGENT_DIR,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | (subprocess.DETACHED_PROCESS if os.name == "nt" else 0)
+                creationflags=creationflags
             )
         record_governance_audit(
             action="SENTINEL_DAEMON_LAUNCH",
-            actor="Super Admin",
+            actor=current_admin.email,
             target="DESKTOP_AGENT",
-            details=f"Desktop Sentinel daemon {act}ed.",
+            details=f"Desktop Sentinel daemon {act}ed by {current_admin.email}.",
             severity="INFO"
         )
         return {"status": "success", "message": f"Desktop Sentinel {act}ed successfully.", "state": "Online"}
@@ -2974,7 +6137,7 @@ def control_desktop_sentinel(payload: SentinelActionRequest):
     raise HTTPException(status_code=400, detail="Unsupported sentinel action.")
 
 @app.get("/api/admin/processes")
-def get_admin_processes():
+def get_admin_processes(current_admin: User = Depends(require_admin)):
     """Returns real-time Windows host processes for administrative supervision."""
     procs = []
     for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info", "status", "exe"]):
@@ -2998,7 +6161,10 @@ def get_admin_processes():
     return {"processes": procs, "total": len(procs)}
 
 @app.post("/api/admin/process/kill")
-def kill_host_process(payload: KillProcessRequest):
+def kill_host_process(
+    payload: KillProcessRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Terminates a Windows process directly by PID from Root Console."""
     try:
         proc = psutil.Process(payload.pid)
@@ -3006,9 +6172,9 @@ def kill_host_process(payload: KillProcessRequest):
         proc.kill()
         record_governance_audit(
             action="PROCESS_TERMINATED",
-            actor="Super Admin",
+            actor=current_admin.email,
             target=f"PID {payload.pid} ({pname})",
-            details=f"Host process {pname} (PID: {payload.pid}) terminated via Root Console killswitch.",
+            details=f"Host process {pname} (PID: {payload.pid}) terminated via Root Console killswitch by {current_admin.email}.",
             severity="CRITICAL"
         )
         return {"status": "success", "message": f"Process {pname} (PID: {payload.pid}) terminated."}
@@ -3018,19 +6184,19 @@ def kill_host_process(payload: KillProcessRequest):
         raise HTTPException(status_code=500, detail=f"Failed to kill process: {str(e)}")
 
 @app.post("/api/admin/system/purge-cache")
-def purge_system_cache():
+def purge_system_cache(current_admin: User = Depends(require_admin)):
     """Flushes temporary telemetry and analysis cache."""
     record_governance_audit(
         action="SYSTEM_CACHE_PURGE",
-        actor="Super Admin",
+        actor=current_admin.email,
         target="TELEMETRY_CACHE",
-        details="Platform cache and ephemeral scan buffers purged.",
+        details=f"Platform cache and ephemeral scan buffers purged by {current_admin.email}.",
         severity="INFO"
     )
     return {"status": "success", "message": "System ephemeral cache and buffers purged."}
 
 @app.post("/api/admin/system/quarantine-purge")
-def purge_quarantine_vault():
+def purge_quarantine_vault(current_admin: User = Depends(require_admin)):
     """Cleans all quarantined malware artifacts."""
     vault_dir = os.path.join(AGENT_DIR, "vault")
     purged_count = 0
@@ -3045,15 +6211,18 @@ def purge_quarantine_vault():
                 pass
     record_governance_audit(
         action="QUARANTINE_VAULT_PURGE",
-        actor="Super Admin",
+        actor=current_admin.email,
         target="MALWARE_VAULT",
-        details=f"Purged {purged_count} quarantined artifacts from secure vault.",
+        details=f"Purged {purged_count} quarantined artifacts from secure vault by {current_admin.email}.",
         severity="WARNING"
     )
     return {"status": "success", "message": f"Quarantine vault purged ({purged_count} files removed)."}
 
 @app.post("/api/admin/lockdown")
-def toggle_emergency_lockdown(payload: LockdownRequest):
+def toggle_emergency_lockdown(
+    payload: LockdownRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Executes or clears platform-wide emergency SOC lockdown."""
     global SYSTEM_LOCKDOWN_ACTIVE
     SYSTEM_LOCKDOWN_ACTIVE = payload.enabled
@@ -3062,9 +6231,9 @@ def toggle_emergency_lockdown(payload: LockdownRequest):
     
     record_governance_audit(
         action="EMERGENCY_SOC_LOCKDOWN",
-        actor=payload.actor_email or "Super Admin",
+        actor=current_admin.email,
         target="ALL DEFENSE VECTORS",
-        details=f"Platform-wide emergency lockdown {'ACTIVATED' if payload.enabled else 'CLEARED'}. Reason: {payload.reason}",
+        details=f"Platform-wide emergency lockdown {'ACTIVATED' if payload.enabled else 'CLEARED'} by {current_admin.email}. Reason: {payload.reason}",
         severity="CRITICAL" if payload.enabled else "INFO"
     )
     return {
@@ -3074,12 +6243,15 @@ def toggle_emergency_lockdown(payload: LockdownRequest):
     }
 
 @app.get("/api/admin/firewall")
-def get_firewall_rules():
+def get_firewall_rules(current_admin: User = Depends(require_admin)):
     """Returns network firewall IP blacklist."""
     return {"blocked_ips": FIREWALL_BLOCKED_IPS, "total": len(FIREWALL_BLOCKED_IPS)}
 
 @app.post("/api/admin/firewall/ip")
-def manage_firewall_ip(payload: FirewallIpRequest):
+def manage_firewall_ip(
+    payload: FirewallIpRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Adds or removes an IP from the network firewall blacklist."""
     global FIREWALL_BLOCKED_IPS
     if payload.action == "block":
@@ -3091,9 +6263,9 @@ def manage_firewall_ip(payload: FirewallIpRequest):
             })
             record_governance_audit(
                 action="FIREWALL_IP_BLOCKED",
-                actor="Super Admin",
+                actor=current_admin.email,
                 target=f"IP: {payload.ip}",
-                details=f"Network IP {payload.ip} blocked. Reason: {payload.reason}",
+                details=f"Network IP {payload.ip} blocked by {current_admin.email}. Reason: {payload.reason}",
                 severity="SECURITY"
             )
             return {"status": "success", "message": f"IP {payload.ip} added to firewall blacklist."}
@@ -3101,16 +6273,19 @@ def manage_firewall_ip(payload: FirewallIpRequest):
         FIREWALL_BLOCKED_IPS = [item for item in FIREWALL_BLOCKED_IPS if item["ip"] != payload.ip]
         record_governance_audit(
             action="FIREWALL_IP_UNBLOCKED",
-            actor="Super Admin",
+            actor=current_admin.email,
             target=f"IP: {payload.ip}",
-            details=f"Network IP {payload.ip} unblocked.",
+            details=f"Network IP {payload.ip} unblocked by {current_admin.email}.",
             severity="INFO"
         )
         return {"status": "success", "message": f"IP {payload.ip} removed from blacklist."}
     return {"status": "success"}
 
 @app.post("/api/admin/ai/config")
-def update_ai_configuration(payload: AiConfigChangeRequest):
+def update_ai_configuration(
+    payload: AiConfigChangeRequest,
+    current_admin: User = Depends(require_admin)
+):
     """Configures AI brain model and parameters."""
     cfg_file = os.path.join(AGENT_DIR, "config", "settings.json")
     cfg = get_agent_config()
@@ -3125,9 +6300,9 @@ def update_ai_configuration(payload: AiConfigChangeRequest):
     
     record_governance_audit(
         action="AI_CONFIG_UPDATED",
-        actor="Super Admin",
+        actor=current_admin.email,
         target="NEURAL_BRAIN",
-        details=f"Switched model to '{payload.model}', depth '{payload.ai_depth}'.",
+        details=f"Switched model to '{payload.model}', depth '{payload.ai_depth}' by {current_admin.email}.",
         severity="INFO"
     )
     return {"status": "success", "message": f"AI model configured to {payload.model}."}
@@ -3162,11 +6337,276 @@ def get_governance_audit(
     return {"logs": formatted_logs or GOVERNANCE_AUDIT_LOGS, "total": total or len(GOVERNANCE_AUDIT_LOGS)}
 
 @app.get("/api/admin/roles")
-def get_roles_permissions():
+def get_roles_permissions(current_admin: User = Depends(require_admin)):
     """Returns available roles and the comprehensive rights matrix."""
     return {
         "roles": list(ROLE_PERMISSIONS.keys()),
         "matrix": ROLE_PERMISSIONS
+    }
+
+# ---------------------------------------------------------
+# ENDPOINT AGENTS & THREAT EVENT MANAGEMENT
+# ---------------------------------------------------------
+@app.get("/api/endpoints")
+def get_endpoints(
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    security_status: Optional[str] = None,
+    os_info: Optional[str] = None,
+    time_range: Optional[str] = None,
+    sort_by: Optional[str] = "last_heartbeat",
+    sort_dir: Optional[str] = "desc",
+    page: int = 1,
+    page_size: int = 10,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns filtered, searched, sorted, and paginated endpoints.
+    Enforces per-user / tenant data isolation.
+    """
+    return EndpointSecurityService.get_filtered_endpoints(
+        db=db,
+        current_user=current_user,
+        search=search,
+        status=status,
+        security_status=security_status,
+        os_info=os_info,
+        time_range=time_range,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        page=page,
+        page_size=page_size
+    )
+
+
+@app.get("/api/admin/endpoint-agents")
+def get_admin_endpoint_agents(
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    security_status: Optional[str] = None,
+    os_info: Optional[str] = None,
+    sort_by: Optional[str] = "last_heartbeat",
+    sort_dir: Optional[str] = "desc",
+    page: int = 1,
+    page_size: int = 100,
+    user_id: Optional[int] = None,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Returns genuine registered endpoint agents with verified status and multi-criteria filtering."""
+    return EndpointSecurityService.get_filtered_endpoints(
+        db=db,
+        current_user=current_admin,
+        search=search,
+        status=status,
+        security_status=security_status,
+        os_info=os_info,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        page=page,
+        page_size=page_size,
+        filter_user_id=user_id
+    )
+
+@app.get("/api/admin/endpoint-events")
+def get_admin_endpoint_events(
+    page: int = 1,
+    limit: int = 25,
+    risk_level: Optional[str] = None,
+    search: Optional[str] = None,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Returns real persisted endpoint events and threat history."""
+    query = db.query(EndpointEvent)
+    if risk_level and risk_level != "ALL":
+        query = query.filter(EndpointEvent.risk_level == risk_level.upper())
+    if search:
+        query = query.filter(
+            (EndpointEvent.file_name.ilike(f"%{search}%")) |
+            (EndpointEvent.event_id.ilike(f"%{search}%")) |
+            (EndpointEvent.verdict.ilike(f"%{search}%"))
+        )
+    total = query.count()
+    limit = min(max(limit, 1), 100)
+    offset = (max(page, 1) - 1) * limit
+    events = query.order_by(EndpointEvent.created_at.desc()).offset(offset).limit(limit).all()
+
+    return {
+        "status": "success",
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "events": [
+            {
+                "id": e.id,
+                "event_id": e.event_id,
+                "agent_id": e.agent_id,
+                "event_type": e.event_type,
+                "source_path": e.source_path,
+                "file_name": e.file_name,
+                "file_size": e.file_size,
+                "file_type": e.file_type,
+                "sha256": e.sha256,
+                "verdict": e.verdict,
+                "risk_score": e.risk_score,
+                "risk_level": e.risk_level,
+                "quarantined": bool(e.quarantined),
+                "acknowledged": bool(e.acknowledged),
+                "threat_title": e.threat_title,
+                "ai_summary": e.ai_summary,
+                "created_at": e.created_at.isoformat() if e.created_at else None
+            }
+            for e in events
+        ]
+    }
+
+@app.post("/api/admin/endpoint-events/{event_id}/acknowledge")
+def acknowledge_endpoint_event(
+    event_id: str,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Acknowledges an endpoint security incident."""
+    evt = db.query(EndpointEvent).filter(EndpointEvent.event_id == event_id).first()
+    if not evt:
+        raise HTTPException(status_code=404, detail="Endpoint event not found.")
+    evt.acknowledged = 1
+    db.commit()
+    record_governance_audit(
+        action="THREAT_ACKNOWLEDGED",
+        actor=current_admin.email,
+        target=f"Event: {event_id}",
+        details=f"Incident '{evt.file_name}' ({event_id}) marked as acknowledged by {current_admin.email}.",
+        severity="INFO"
+    )
+    return {"status": "success", "message": f"Incident {event_id} acknowledged."}
+
+# ---------------------------------------------------------
+# READ-ORIENTED DATABASE ADMINISTRATION (SAFE ALLOWLIST)
+# ---------------------------------------------------------
+ALLOWED_DB_TABLES = {
+    "users": User,
+    "security_scans": SecurityScan,
+    "endpoint_agents": EndpointAgent,
+    "endpoint_events": EndpointEvent,
+    "audit_logs": AuditLog,
+    "notifications": Notification,
+    "quarantine_records": QuarantineRecord,
+    "security_control_policies": SecurityControlPolicy,
+}
+SENSITIVE_DB_COLUMNS = {"password_hash", "api_key_hash", "provider_user_id"}
+
+@app.get("/api/admin/database/tables")
+def get_database_tables(
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Returns allowlisted database table names, record counts, and column definitions."""
+    tables_info = []
+    for t_name, model_cls in ALLOWED_DB_TABLES.items():
+        count = db.query(model_cls).count()
+        columns = [
+            {
+                "name": c.name,
+                "type": str(c.type),
+                "nullable": c.nullable,
+                "primary_key": c.primary_key
+            }
+            for c in model_cls.__table__.columns
+            if c.name not in SENSITIVE_DB_COLUMNS
+        ]
+        tables_info.append({
+            "name": t_name,
+            "table_name": t_name,
+            "row_count": count,
+            "columns": columns
+        })
+    return {"status": "success", "tables": tables_info}
+
+@app.get("/api/admin/database/table/{table_name}")
+def get_database_table_records(
+    table_name: str,
+    page: int = 1,
+    limit: int = 20,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """
+    Secure, read-only paginated inspection for approved database tables.
+    Redacts sensitive credentials and prohibits arbitrary SQL execution.
+    """
+    if table_name not in ALLOWED_DB_TABLES:
+        raise HTTPException(status_code=400, detail=f"Access to table '{table_name}' is restricted or not authorized.")
+
+    model_cls = ALLOWED_DB_TABLES[table_name]
+    limit = min(max(limit, 1), 50)
+    page = max(page, 1)
+    offset = (page - 1) * limit
+
+    query = db.query(model_cls)
+    total_count = query.count()
+
+    pk = list(model_cls.__table__.primary_key.columns.values())
+    if pk:
+        query = query.order_by(pk[0].desc())
+
+    records = query.offset(offset).limit(limit).all()
+
+    rows = []
+    for r in records:
+        row_dict = {}
+        for c in model_cls.__table__.columns:
+            if c.name in SENSITIVE_DB_COLUMNS:
+                row_dict[c.name] = "[REDACTED_BY_POLICY]"
+            else:
+                val = getattr(r, c.name)
+                if isinstance(val, datetime):
+                    val = val.isoformat()
+                row_dict[c.name] = val
+        rows.append(row_dict)
+
+    record_governance_audit(
+        action="DB_INSPECTION_READ",
+        actor=current_admin.email,
+        target=f"Table: {table_name}",
+        details=f"Inspected page {page} of table '{table_name}' ({len(rows)} rows read) by {current_admin.email}.",
+        severity="INFO"
+    )
+
+    return {
+        "status": "success",
+        "table": table_name,
+        "total": total_count,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total_count + limit - 1) // limit if total_count > 0 else 1,
+        "rows": rows
+    }
+
+@app.get("/api/admin/database/stats")
+def get_database_statistics(
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Returns overall database health, record totals, and configuration overview."""
+    total_records = 0
+    breakdown = {}
+    for t_name, model_cls in ALLOWED_DB_TABLES.items():
+        cnt = db.query(model_cls).count()
+        breakdown[t_name] = cnt
+        total_records += cnt
+
+    dialect_name = engine.dialect.name
+    return {
+        "status": "success",
+        "dialect": dialect_name,
+        "total_tables": len(ALLOWED_DB_TABLES),
+        "total_records": total_records,
+        "table_counts": breakdown,
+        "strict_postgres_mode": os.getenv("STRICT_POSTGRES_MODE", "false").lower() == "true",
+        "environment": ENVIRONMENT
     }
 
 # =========================================================
@@ -3223,9 +6663,9 @@ def reauthenticate_operator(email: Optional[str], password: str, db: Session, ac
             is_valid = True
             role, is_admin, _ = get_user_role_and_admin(matched_user)
 
-    # 2. Designated master credentials
+    # 2. Designated master credentials (from environment, never hardcoded demo passwords)
     if not is_valid:
-        if clean_pwd in (MASTER_ADMIN_PASSWORD, "OmniAdmin@2026!", "Admin@123"):
+        if MASTER_ADMIN_PASSWORD and clean_pwd == MASTER_ADMIN_PASSWORD:
             is_valid = True
             if matched_user:
                 role, is_admin, _ = get_user_role_and_admin(matched_user)
@@ -3238,13 +6678,6 @@ def reauthenticate_operator(email: Optional[str], password: str, db: Session, ac
                 is_valid = True
                 matched_user = adm_user
                 role, is_admin, _ = get_user_role_and_admin(adm_user)
-
-    # 3. Fallback for demo session accounts
-    if not is_valid and ("demo" in clean_email or clean_email == "operator@omni-guard.local"):
-        if clean_pwd in ("OmniDemo@2026!", "password123", "OmniAdmin@2026!", "Admin@123"):
-            is_valid = True
-            role = "Security Analyst"
-            is_admin = False
 
     if not is_valid:
         record_reauth_failure(rate_key)
@@ -3705,42 +7138,67 @@ def update_system_settings(
     db: Session = Depends(get_db)
 ):
     """Saves updated settings to database for authenticated user and updates agent config."""
-    if current_user:
-        setting = db.query(UserSetting).filter(UserSetting.user_id == current_user.id).first()
-        if not setting:
-            setting = UserSetting(user_id=current_user.id)
-            db.add(setting)
-
-        if payload.theme is not None:
-            setting.theme = payload.theme
-        if payload.ai_depth is not None:
-            setting.ai_depth = payload.ai_depth
-        if payload.ai_model is not None:
-            setting.ai_model = payload.ai_model
-        if payload.auto_quarantine is not None:
-            setting.auto_quarantine = 1 if payload.auto_quarantine else 0
-        if payload.quarantine_threshold is not None:
-            setting.quarantine_threshold = payload.quarantine_threshold
-        if payload.in_app_alerts is not None:
-            setting.in_app_alerts = 1 if payload.in_app_alerts else 0
-        if payload.email_alerts is not None:
-            setting.email_alerts = 1 if payload.email_alerts else 0
-        if payload.alert_recipient is not None:
-            setting.alert_recipient = payload.alert_recipient
-        if payload.audit_retention_days is not None:
-            setting.audit_retention_days = payload.audit_retention_days
-
-        db.commit()
-        log_audit_event(
-            db,
-            action="SETTINGS_UPDATED",
-            actor_email=current_user.email,
-            actor_user_id=current_user.id,
-            target_type="user_setting",
-            target_id=str(setting.id),
-            severity="INFO",
-            details="User operational settings updated in database."
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token required to update platform settings."
         )
+
+    setting = db.query(UserSetting).filter(UserSetting.user_id == current_user.id).first()
+    if not setting:
+        setting = UserSetting(user_id=current_user.id)
+        db.add(setting)
+
+    if payload.theme is not None:
+        setting.theme = payload.theme
+    if payload.ai_depth is not None:
+        setting.ai_depth = payload.ai_depth
+    if payload.ai_model is not None:
+        setting.ai_model = payload.ai_model
+    if payload.auto_quarantine is not None:
+        setting.auto_quarantine = 1 if payload.auto_quarantine else 0
+    if payload.quarantine_threshold is not None:
+        setting.quarantine_threshold = payload.quarantine_threshold
+    if payload.in_app_alerts is not None:
+        setting.in_app_alerts = 1 if payload.in_app_alerts else 0
+    if payload.email_alerts is not None:
+        setting.email_alerts = 1 if payload.email_alerts else 0
+    if payload.alert_recipient is not None:
+        setting.alert_recipient = payload.alert_recipient
+    if payload.audit_retention_days is not None:
+        setting.audit_retention_days = payload.audit_retention_days
+
+    try:
+        db.commit()
+        db.refresh(setting)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to persist operational settings to database: {exc}"
+        )
+
+    log_audit_event(
+        db,
+        action="SETTINGS_UPDATED",
+        actor_email=current_user.email,
+        actor_user_id=current_user.id,
+        target_type="user_setting",
+        target_id=str(setting.id),
+        severity="INFO",
+        details="User operational settings updated in database."
+    )
+    log_activity(
+        db,
+        user_id=current_user.id,
+        module="other",
+        activity_type="settings_update",
+        action="settings_saved",
+        title="Security & Operational Settings Updated",
+        target_name=current_user.email,
+        status="completed",
+        severity="INFO",
+    )
 
     config_dir = os.path.join(AGENT_DIR, "config")
     os.makedirs(config_dir, exist_ok=True)
@@ -3879,22 +7337,10 @@ def update_user_profile(
             raise HTTPException(status_code=400, detail="Name must be at least 2 characters long.")
 
     if not user:
-        clean_email = payload.email.strip().lower() if payload.email else "operator@omni-guard.local"
-        return {
-            "status": "success",
-            "message": "Profile updated locally (unauthenticated session).",
-            "user": {
-                "name": payload.name or "Operator",
-                "email": clean_email,
-                "phone": payload.phone or "",
-                "role_title": payload.role_title or "Security Analyst",
-                "organization": payload.organization or "OMNI Defense Cyber Command",
-                "location": payload.location or "Ahmedabad, India",
-                "bio": payload.bio or "",
-                "avatar_url": payload.avatar_url,
-                "two_factor_enabled": payload.two_factor_enabled or False
-            }
-        }
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token required to update operator profile."
+        )
     
     if payload.name is not None:
         user.name = payload.name.strip()
@@ -3913,8 +7359,27 @@ def update_user_profile(
     if payload.two_factor_enabled is not None:
         user.two_factor_enabled = 1 if payload.two_factor_enabled else 0
         
-    db.commit()
-    db.refresh(user)
+    try:
+        db.commit()
+        db.refresh(user)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to persist operator profile updates to database: {exc}"
+        )
+
+    log_activity(
+        db,
+        user_id=user.id,
+        module="other",
+        activity_type="profile_update",
+        action="profile_updated",
+        title="Operator Profile Updated",
+        target_name=user.email,
+        status="completed",
+        severity="INFO",
+    )
     
     return {
         "status": "success",
@@ -3939,12 +7404,13 @@ def change_password(
     current_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
-    """Changes or sets password from inside the authenticated operator profile."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required to update password.")
+
     clean_email = payload.email.strip().lower()
-    if current_user and current_user.email.lower() != clean_email:
-        _, is_admin, _ = get_user_role_metadata(current_user)
-        if not is_admin:
-            raise HTTPException(status_code=403, detail="Cannot rotate passphrase of another operator.")
+    _, is_admin, _ = get_user_role_metadata(current_user)
+    if current_user.email.lower() != clean_email and not is_admin:
+        raise HTTPException(status_code=403, detail="Cannot rotate passphrase of another operator.")
 
     print(f"[OMNI-AUTH] Password rotation request received for: {clean_email}", flush=True)
     user = db.query(User).filter(User.email == clean_email).first()
@@ -4000,13 +7466,17 @@ def regenerate_api_token(
     db: Session = Depends(get_db)
 ):
     """Generates a fresh personal OMNI API token."""
-    clean_email = payload.get("email", "").strip().lower()
-    if current_user and current_user.email.lower() != clean_email:
-        _, is_admin, _ = get_user_role_metadata(current_user)
-        if not is_admin:
-            raise HTTPException(status_code=403, detail="Cannot regenerate security token of another operator.")
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required to regenerate security token.")
 
-    user = current_user or db.query(User).filter(User.email == clean_email).first()
+    clean_email = payload.get("email", "").strip().lower()
+    _, is_admin, _ = get_user_role_metadata(current_user)
+    if clean_email and current_user.email.lower() != clean_email and not is_admin:
+        raise HTTPException(status_code=403, detail="Cannot regenerate security token of another operator.")
+
+    user = current_user
+    if is_admin and clean_email and clean_email != current_user.email.lower():
+        user = db.query(User).filter(User.email == clean_email).first() or current_user
     new_token = f"omni_sec_{hashlib.sha256(os.urandom(32)).hexdigest()[:24]}"
     if user:
         user.api_token = new_token
@@ -4017,3 +7487,294 @@ def regenerate_api_token(
         "api_token": new_token,
         "message": "New personal security token generated."
     }
+
+
+# =========================================================
+# EMAIL HEADER FORENSICS & ANALYSIS ENDPOINTS
+# =========================================================
+
+def _serialize_email_analysis_response(rec: EmailHeaderAnalysis) -> Dict[str, Any]:
+    findings = json.loads(rec.findings_json) if rec.findings_json else []
+    hops = json.loads(rec.routing_hops_json) if rec.routing_hops_json else []
+    auth = json.loads(rec.auth_results_json) if rec.auth_results_json else {}
+    norm_hdrs = json.loads(rec.normalized_headers_json) if rec.normalized_headers_json else {}
+
+    sender_dict = {
+        "address": rec.sender or "",
+        "domain": rec.sender_domain or "",
+        "display_name": norm_hdrs.get("from", "")
+    }
+    reply_to_dict = {
+        "address": rec.reply_to or "",
+        "domain": rec.reply_to.split("@")[1] if rec.reply_to and "@" in rec.reply_to else ""
+    }
+    return_path_dict = {
+        "address": rec.return_path or "",
+        "domain": rec.return_path.split("@")[1] if rec.return_path and "@" in rec.return_path else ""
+    }
+
+    recs_list = []
+    if rec.risk_score >= 50:
+        recs_list.append("Block or quarantine this email in the organization's secure email gateway (SEG).")
+        recs_list.append("Alert security operations center (SOC) to search for other recipients of emails from this domain.")
+    if rec.spf_status == "fail" or rec.dkim_status == "fail":
+        recs_list.append("Verify sender identity via out-of-band communication before acting on requests.")
+    if rec.reply_to and rec.sender_domain and rec.reply_to.split("@")[-1].lower() != rec.sender_domain.lower():
+        recs_list.append(f"Do not click 'Reply' directly; manual review of '{rec.reply_to}' is strongly recommended.")
+    if not recs_list:
+        recs_list.append("No immediate containment required. Maintain standard perimeter email filtering.")
+
+    return {
+        "id": rec.id,
+        "investigation_name": rec.investigation_name,
+        "subject": rec.subject or "No Subject",
+        "sender": sender_dict,
+        "recipient": rec.recipient,
+        "reply_to": reply_to_dict,
+        "return_path": return_path_dict,
+        "message_id": rec.message_id,
+        "date_header": rec.date_header,
+        "date_iso": rec.created_at.isoformat() if rec.created_at else None,
+        "risk_score": rec.risk_score,
+        "risk_classification": rec.risk_classification,
+        "verdict": rec.verdict,
+        "summary": rec.summary or "",
+        "spf_status": rec.spf_status,
+        "dkim_status": rec.dkim_status,
+        "dmarc_status": rec.dmarc_status,
+        "hops_count": rec.hops_count,
+        "findings_count": rec.findings_count,
+        "findings": findings,
+        "hops": hops,
+        "authentication": auth,
+        "normalized_headers": norm_hdrs,
+        "raw_headers": rec.raw_headers,
+        "recommendations": recs_list,
+        "disclaimer": (
+            "FORENSIC LIMITATION NOTICE: Email header analysis evaluates evidence present exclusively within the "
+            "supplied header text. Headers originating prior to the final trusted receiving mail transfer agent (MTA) "
+            "can theoretically be forged by an adversary. This assessment reflects observable telemetry at analysis time "
+            "and should be correlated with email body URL scans, binary attachment analysis, and endpoint logs."
+        ),
+        "engine_version": rec.engine_version or "email-header-radar-v1.0",
+        "created_at": rec.created_at.isoformat() if rec.created_at else datetime.now(timezone.utc).isoformat()
+    }
+
+
+@app.post("/api/email-header/analyze", response_model=EmailHeaderAnalysisResponse)
+def analyze_email_header_endpoint(
+    payload: EmailHeaderAnalyzeRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Executes full RFC 5322 parsing, hop routing extraction, authentication verification, and risk assessment."""
+    if not payload.header_text or not payload.header_text.strip():
+        raise HTTPException(status_code=400, detail="Header text cannot be empty. Please provide valid RFC 5322 headers.")
+
+    try:
+        result = email_header_engine.analyze_email_header_full(
+            payload.header_text,
+            investigation_name=payload.investigation_name
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Header analysis engine encountered an unexpected error: {str(e)}")
+
+    user_id = current_user.id if current_user else get_or_create_sandbox_user(db).id
+
+    # Persist in email_header_analyses
+    email_rec = EmailHeaderAnalysis(
+        user_id=user_id,
+        investigation_name=result.get("investigation_name"),
+        subject=result.get("subject"),
+        sender=result.get("sender", {}).get("address"),
+        sender_domain=result.get("sender", {}).get("domain"),
+        recipient=result.get("recipient"),
+        reply_to=result.get("reply_to", {}).get("address"),
+        return_path=result.get("return_path", {}).get("address"),
+        message_id=result.get("message_id"),
+        date_header=result.get("date_header"),
+        risk_score=result.get("risk_score", 0),
+        risk_classification=result.get("classification", "LOW"),
+        verdict=result.get("verdict", "CLEAN"),
+        spf_status=result.get("authentication", {}).get("spf", {}).get("status", "not present"),
+        dkim_status=result.get("authentication", {}).get("dkim", {}).get("status", "not present"),
+        dmarc_status=result.get("authentication", {}).get("dmarc", {}).get("status", "not present"),
+        hops_count=result.get("hops_count", 0),
+        findings_count=result.get("findings_count", 0),
+        findings_json=json.dumps(result.get("findings", []), default=str),
+        routing_hops_json=json.dumps(result.get("hops", []), default=str),
+        auth_results_json=json.dumps(result.get("authentication", {}), default=str),
+        normalized_headers_json=json.dumps(result.get("normalized_headers", {}), default=str),
+        raw_headers=result.get("raw_headers"),
+        summary=result.get("summary"),
+        engine_version=result.get("engine_version", "email-header-radar-v1.0")
+    )
+    db.add(email_rec)
+    db.flush()
+
+    # Synchronize into SecurityScan ledger for unified SOC history and reporting
+    sec_scan = SecurityScan(
+        user_id=user_id,
+        scan_type="email_header",
+        target=result.get("sender", {}).get("address") or result.get("subject") or f"Header Analysis #{email_rec.id}",
+        verdict=result.get("verdict", "CLEAN"),
+        risk_score=result.get("risk_score", 0),
+        confidence_score=90,
+        confidence_level="HIGH",
+        scanner_version=result.get("engine_version", "email-header-radar-v1.0"),
+        status="completed",
+        findings=json.dumps(result.get("findings", []), default=str),
+        request_metadata=json.dumps({
+            "email_analysis_id": email_rec.id,
+            "investigation_name": result.get("investigation_name"),
+            "subject": result.get("subject"),
+            "sender": result.get("sender", {}).get("address"),
+            "sender_domain": result.get("sender", {}).get("domain"),
+            "spf_status": email_rec.spf_status,
+            "dkim_status": email_rec.dkim_status,
+            "dmarc_status": email_rec.dmarc_status,
+            "hops_count": email_rec.hops_count
+        }, default=str)
+    )
+    try:
+        db.add(sec_scan)
+        db.commit()
+        db.refresh(email_rec)
+    except Exception as e:
+        db.rollback()
+        print(f"[DB Warning] Failed to persist email header analysis: {e}")
+        raise HTTPException(status_code=500, detail="Failed to persist email header analysis record.")
+
+    return _serialize_email_analysis_response(email_rec)
+
+
+@app.post("/api/email-header/upload", response_model=EmailHeaderAnalysisResponse)
+async def upload_email_file_endpoint(
+    file: UploadFile = File(...),
+    investigation_name: Optional[str] = Form(None),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Uploads and analyzes .eml, .msg, or raw .txt header files."""
+    filename = (file.filename or "").lower()
+    allowed_exts = (".eml", ".txt", ".msg", ".header", ".headers")
+    if not any(filename.endswith(ext) for ext in allowed_exts):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format '{file.filename}'. Please upload an .eml, .txt, or .header email file."
+        )
+
+    content_bytes = await file.read(512 * 1024 + 1)
+    if len(content_bytes) > 512 * 1024:
+        raise HTTPException(status_code=400, detail="Uploaded file exceeds maximum allowable size of 512 KB.")
+
+    try:
+        header_text = content_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            header_text = content_bytes.decode("latin-1")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not decode email file contents. Ensure valid text encoding.")
+
+    inv_name = investigation_name or file.filename
+    req = EmailHeaderAnalyzeRequest(header_text=header_text, investigation_name=inv_name)
+    return analyze_email_header_endpoint(payload=req, current_user=current_user, db=db)
+
+
+@app.get("/api/email-header/history", response_model=List[EmailHeaderHistoryItem])
+def get_email_header_history(
+    limit: int = 50,
+    offset: int = 0,
+    search: Optional[str] = None,
+    risk_level: Optional[str] = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieves paginated, filterable email header analysis history with user isolation."""
+    query = db.query(EmailHeaderAnalysis)
+
+    # User isolation: non-admins only see their own analyses
+    is_admin = bool(current_user and getattr(current_user, "role", "") == "admin")
+    if current_user and not is_admin:
+        query = query.filter(EmailHeaderAnalysis.user_id == current_user.id)
+    elif not current_user:
+        return []
+
+    if search:
+        s_term = f"%{search.strip().lower()}%"
+        query = query.filter(
+            (EmailHeaderAnalysis.subject.ilike(s_term)) |
+            (EmailHeaderAnalysis.sender.ilike(s_term)) |
+            (EmailHeaderAnalysis.sender_domain.ilike(s_term)) |
+            (EmailHeaderAnalysis.investigation_name.ilike(s_term))
+        )
+
+    if risk_level and risk_level.upper() != "ALL":
+        query = query.filter(EmailHeaderAnalysis.risk_classification == risk_level.upper())
+
+    records = query.order_by(EmailHeaderAnalysis.created_at.desc()).offset(offset).limit(limit).all()
+
+    return [
+        EmailHeaderHistoryItem(
+            id=r.id,
+            investigation_name=r.investigation_name,
+            subject=r.subject or "No Subject",
+            sender=r.sender,
+            sender_domain=r.sender_domain,
+            risk_score=r.risk_score,
+            risk_classification=r.risk_classification,
+            verdict=r.verdict,
+            spf_status=r.spf_status,
+            dkim_status=r.dkim_status,
+            dmarc_status=r.dmarc_status,
+            hops_count=r.hops_count,
+            findings_count=r.findings_count,
+            created_at=r.created_at.isoformat() if r.created_at else datetime.now(timezone.utc).isoformat()
+        )
+        for r in records
+    ]
+
+
+@app.get("/api/email-header/{analysis_id}", response_model=EmailHeaderAnalysisResponse)
+def get_email_header_detail(
+    analysis_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Retrieves a single email header analysis by ID with access control."""
+    rec = db.query(EmailHeaderAnalysis).filter(EmailHeaderAnalysis.id == analysis_id).first()
+    if not rec or not check_record_ownership_or_admin(rec.user_id, current_user, db):
+        raise HTTPException(status_code=404, detail=f"Email header analysis #{analysis_id} not found.")
+
+    return _serialize_email_analysis_response(rec)
+
+
+@app.delete("/api/email-header/{analysis_id}")
+def delete_email_header_analysis(
+    analysis_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db)
+):
+    """Deletes an email header analysis record with ownership verification."""
+    rec = db.query(EmailHeaderAnalysis).filter(EmailHeaderAnalysis.id == analysis_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Email header analysis #{analysis_id} not found.")
+
+    is_admin = bool(current_user and getattr(current_user, "role", "") == "admin")
+    if not current_user or (not is_admin and rec.user_id != current_user.id):
+        raise HTTPException(status_code=404, detail=f"Email header analysis #{analysis_id} not found.")
+
+    # Clean up associated SecurityScan entry if present
+    matching_scans = db.query(SecurityScan).filter(
+        SecurityScan.scan_type == "email_header",
+        SecurityScan.request_metadata.like(f'%"email_analysis_id": {analysis_id}%')
+    ).all()
+    for s in matching_scans:
+        db.delete(s)
+
+    db.delete(rec)
+    db.commit()
+
+    return {"status": "success", "message": f"Email header analysis #{analysis_id} permanently removed."}

@@ -8,6 +8,8 @@ import {
   FileSearch,
   Mic2,
   Monitor,
+  Download,
+  Activity,
   ShieldCheck,
   ShieldAlert,
   Calendar,
@@ -16,20 +18,44 @@ import {
   CheckCircle,
   Sparkles,
   Filter,
+  FileText,
+  X,
+  AlertCircle,
 } from "lucide-react";
 import "./History.css";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import Pagination from "../components/Pagination";
+import { API_BASE } from "../services/api";
+
+const MODULE_OPTIONS = [
+  { key: "all", label: "All Activities" },
+  { key: "endpoint", label: "Endpoint" },
+  { key: "downloads", label: "Downloads" },
+  { key: "web_protection", label: "Web Protection" },
+  { key: "file_protection", label: "File Protection" },
+  { key: "voice_protection", label: "Voice Protection" },
+  { key: "other", label: "Other Activities" },
+];
 
 function History() {
   const navigate = useNavigate();
 
   const [logs, setLogs] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [totalPages, setTotalPages] = useState(1);
   const [isLoading, setIsLoading] = useState(true);
-  const [selectedVector, setSelectedVector] = useState("All");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [selectedModule, setSelectedModule] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [severityFilter, setSeverityFilter] = useState("all");
+  const [sortOrder, setSortOrder] = useState("newest");
   const [timeFilter, setTimeFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [copiedHash, setCopiedHash] = useState(null);
   const [refreshCount, setRefreshCount] = useState(0);
+  const [selectedActivity, setSelectedActivity] = useState(null);
 
   // Central OMNI Copilot Integration
   const { openCopilot } = useCopilot();
@@ -38,51 +64,81 @@ function History() {
     page: "History",
     route: "/history",
     purpose: "Immutable chronological audit log of all scans, quarantine operations, and threat mitigations",
-    availableActions: ["Filter by vector", "Filter by timeframe", "Search audit trail", "Verify hash"],
+    availableActions: ["Filter by module", "Filter by timeframe", "Search audit trail", "Verify hash"],
     currentInput: searchQuery || null,
     currentResult: {
-      totalLogs: logs.length,
-      activeVector: selectedVector,
+      totalLogs: total,
+      activeModule: selectedModule,
       timeFilter: timeFilter,
     },
-    errors: [],
+    errors: errorMsg ? [errorMsg] : [],
   });
 
-  // Safe async fetch without triggering cascading render warnings
   useEffect(() => {
     let ignore = false;
 
     async function loadLogs() {
+      setIsLoading(true);
+      setErrorMsg("");
       try {
         const token = localStorage.getItem("omniToken");
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch("http://localhost:8000/api/history", { headers });
+        if (!token) {
+          if (!ignore) {
+            setLogs([]);
+            setTotal(0);
+            setErrorMsg("Authentication required. Please log in to view your activity history.");
+            setIsLoading(false);
+          }
+          return;
+        }
+
+        const params = new URLSearchParams({
+          module: selectedModule,
+          status: statusFilter,
+          severity: severityFilter,
+          timeframe: timeFilter,
+          sort: sortOrder,
+          page: String(page),
+          page_size: String(pageSize),
+          limit: String(pageSize),
+        });
+        if (searchQuery.trim()) {
+          params.set("search", searchQuery.trim());
+        }
+
+        const res = await fetch(`${API_BASE}/api/history?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (res.ok) {
           const data = await res.json();
           if (!ignore) {
             setLogs(data.logs || []);
+            setTotal(data.total ?? (data.logs || []).length);
+            setTotalPages(data.total_pages || 1);
             setIsLoading(false);
           }
         } else {
+          const errData = await res.json().catch(() => ({}));
           if (!ignore) {
             setLogs([]);
+            setErrorMsg(errData.detail || `Failed to load history (HTTP ${res.status}).`);
             setIsLoading(false);
           }
         }
       } catch {
         if (!ignore) {
           setLogs([]);
+          setErrorMsg("Unable to connect to OMNI-GUARD backend service.");
           setIsLoading(false);
         }
       }
     }
 
     loadLogs();
-
     return () => {
       ignore = true;
     };
-  }, [refreshCount]);
+  }, [selectedModule, statusFilter, severityFilter, timeFilter, sortOrder, searchQuery, page, pageSize, refreshCount]);
 
   const copyToClipboard = (text) => {
     navigator.clipboard.writeText(text);
@@ -90,52 +146,31 @@ function History() {
     setTimeout(() => setCopiedHash(null), 2500);
   };
 
-  // Filter evaluation logic (Vector, Timeframe, and Search)
-  const filteredLogs = logs.filter((log) => {
-    const matchesVector =
-      selectedVector === "All" ||
-      log.vector?.toLowerCase() === selectedVector.toLowerCase();
-
-    let matchesTime = true;
-    if (timeFilter !== "all" && log.iso_timestamp) {
-      const logDate = new Date(log.iso_timestamp);
-      const now = new Date();
-      const diffDays = (now - logDate) / (1000 * 60 * 60 * 24);
-
-      if (timeFilter === "today") {
-        matchesTime = diffDays <= 1 && logDate.getDate() === now.getDate();
-      } else if (timeFilter === "week") {
-        matchesTime = diffDays <= 7;
-      } else if (timeFilter === "month") {
-        matchesTime = diffDays <= 30;
+  const openActivityDetail = async (log) => {
+    setSelectedActivity(log);
+    if (!log.activity_id) return;
+    try {
+      const token = localStorage.getItem("omniToken");
+      const res = await fetch(`${API_BASE}/api/history/${log.activity_id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (res.ok) {
+        const detail = await res.json();
+        setSelectedActivity(detail);
       }
+    } catch {
+      // Keep list-level detail if fetch fails
     }
+  };
 
-    const q = searchQuery.toLowerCase().trim();
-    const matchesSearch =
-      !q ||
-      log.id?.toLowerCase().includes(q) ||
-      log.target?.toLowerCase().includes(q) ||
-      log.verdict?.toLowerCase().includes(q) ||
-      log.hash?.toLowerCase().includes(q) ||
-      log.timestamp?.toLowerCase().includes(q);
-
-    return matchesVector && matchesTime && matchesSearch;
-  });
-
-  const getVectorIcon = (vector) => {
-    switch (vector?.toLowerCase()) {
-      case "web":
-        return <Globe2 size={14} style={{ color: "#38bdf8" }} />;
-      case "file":
-        return <FileSearch size={14} style={{ color: "#f59e0b" }} />;
-      case "voice":
-        return <Mic2 size={14} style={{ color: "#ec4899" }} />;
-      case "endpoint":
-        return <Monitor size={14} style={{ color: "#10b981" }} />;
-      default:
-        return <ShieldCheck size={14} />;
-    }
+  const getVectorIcon = (moduleOrVector) => {
+    const val = (moduleOrVector || "").toLowerCase();
+    if (val.includes("web")) return <Globe2 size={14} style={{ color: "#38bdf8" }} />;
+    if (val.includes("file")) return <FileSearch size={14} style={{ color: "#f59e0b" }} />;
+    if (val.includes("voice")) return <Mic2 size={14} style={{ color: "#ec4899" }} />;
+    if (val.includes("download")) return <Download size={14} style={{ color: "#a855f7" }} />;
+    if (val.includes("endpoint")) return <Monitor size={14} style={{ color: "#10b981" }} />;
+    return <Activity size={14} style={{ color: "var(--text-secondary)" }} />;
   };
 
 
@@ -194,38 +229,44 @@ function History() {
         {/* CONTROLS & FILTER BAR */}
         <div className="history-controls-card">
           <div className="controls-row-top">
-            <div className="vector-pills">
-              {["All", "File", "Web", "Voice", "Endpoint"].map((v) => (
+            <div className="vector-pills" style={{ flexWrap: "wrap" }}>
+              {MODULE_OPTIONS.map((m) => (
                 <button
-                  key={v}
+                  key={m.key}
                   type="button"
-                  className={`pill-btn ${selectedVector === v ? "active" : ""}`}
-                  onClick={() => setSelectedVector(v)}
+                  className={`pill-btn ${selectedModule === m.key ? "active" : ""}`}
+                  onClick={() => {
+                    setSelectedModule(m.key);
+                    setPage(1);
+                  }}
                 >
-                  {v === "All" ? "All Vectors" : v}
+                  {m.label}
                 </button>
               ))}
             </div>
 
             <div className="search-input-wrapper">
-              <Search size={15} style={{ color: "#94a3b8" }} />
+              <Search size={15} style={{ color: "var(--text-secondary)" }} />
               <input
                 type="text"
-                placeholder="Search artifact, hash, verdict, or date (e.g. 2026, 01:51 PM)..."
+                placeholder="Search target, URL, filename, or description..."
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(1);
+                }}
               />
             </div>
           </div>
 
-          <div className="controls-row-bottom">
+          <div className="controls-row-bottom" style={{ flexWrap: "wrap", gap: "10px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <Filter size={13} style={{ color: "#64748b" }} />
+              <Filter size={13} style={{ color: "var(--text-secondary)" }} />
               <span
                 style={{
                   fontSize: "11px",
                   fontWeight: "700",
-                  color: "#64748b",
+                  color: "var(--text-secondary)",
                   textTransform: "uppercase",
                 }}
               >
@@ -237,130 +278,256 @@ function History() {
               <button
                 type="button"
                 className={`time-chip ${timeFilter === "all" ? "active" : ""}`}
-                onClick={() => setTimeFilter("all")}
+                onClick={() => {
+                  setTimeFilter("all");
+                  setPage(1);
+                }}
               >
-                All Time ({logs.length})
+                All Time ({total})
               </button>
               <button
                 type="button"
                 className={`time-chip ${timeFilter === "today" ? "active" : ""}`}
-                onClick={() => setTimeFilter("today")}
+                onClick={() => {
+                  setTimeFilter("today");
+                  setPage(1);
+                }}
               >
-                Today (Daily)
+                Today
               </button>
               <button
                 type="button"
                 className={`time-chip ${timeFilter === "week" ? "active" : ""}`}
-                onClick={() => setTimeFilter("week")}
+                onClick={() => {
+                  setTimeFilter("week");
+                  setPage(1);
+                }}
               >
-                Past 7 Days (Weekly)
+                Past 7 Days
               </button>
               <button
                 type="button"
                 className={`time-chip ${timeFilter === "month" ? "active" : ""}`}
-                onClick={() => setTimeFilter("month")}
+                onClick={() => {
+                  setTimeFilter("month");
+                  setPage(1);
+                }}
               >
-                Past 30 Days (Monthly)
+                Past 30 Days
               </button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", marginLeft: "auto", flexWrap: "wrap" }}>
+              <select
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Filter by status"
+                style={{
+                  background: "var(--bg-surface-deep)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                  borderRadius: "6px",
+                  padding: "5px 8px",
+                  fontSize: "12px",
+                }}
+              >
+                <option value="all">Status: All</option>
+                <option value="safe">Safe</option>
+                <option value="suspicious">Suspicious</option>
+                <option value="malicious">Malicious</option>
+                <option value="blocked">Blocked</option>
+                <option value="quarantined">Quarantined</option>
+                <option value="completed">Completed</option>
+                <option value="failed">Failed</option>
+                <option value="info">Info</option>
+              </select>
+
+              <select
+                value={severityFilter}
+                onChange={(e) => {
+                  setSeverityFilter(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Filter by severity"
+                style={{
+                  background: "var(--bg-surface-deep)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                  borderRadius: "6px",
+                  padding: "5px 8px",
+                  fontSize: "12px",
+                }}
+              >
+                <option value="all">Severity: All</option>
+                <option value="CRITICAL">Critical</option>
+                <option value="HIGH">High</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="LOW">Low</option>
+                <option value="INFO">Info</option>
+              </select>
+
+              <select
+                value={sortOrder}
+                onChange={(e) => {
+                  setSortOrder(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Sort order"
+                style={{
+                  background: "var(--bg-surface-deep)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                  borderRadius: "6px",
+                  padding: "5px 8px",
+                  fontSize: "12px",
+                }}
+              >
+                <option value="newest">Newest First</option>
+                <option value="oldest">Oldest First</option>
+              </select>
             </div>
           </div>
         </div>
+
+        {errorMsg && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+              padding: "12px 16px",
+              marginBottom: "14px",
+              borderRadius: "8px",
+              background: "rgba(239, 68, 68, 0.12)",
+              border: "1px solid rgba(239, 68, 68, 0.35)",
+              color: "#fca5a5",
+              fontSize: "13px",
+            }}
+          >
+            <AlertCircle size={16} />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         {/* AUDIT LOG TABLE */}
         <div className="history-table-card">
           <table className="history-table">
             <thead>
               <tr>
-                <th>AUDIT ID</th>
-                <th>VECTOR</th>
-                <th>TARGET RESOURCE</th>
-                <th>CRYPTOGRAPHIC FINGERPRINT</th>
-                <th>VERDICT & RISK</th>
+                <th>ACTIVITY</th>
+                <th>MODULE</th>
+                <th>TARGET / DESCRIPTION</th>
+                <th>STATUS & SEVERITY</th>
+                <th>RISK</th>
                 <th>TIMESTAMP</th>
+                <th>ACTIONS</th>
               </tr>
             </thead>
             <tbody>
-              {filteredLogs.length > 0 ? (
-                filteredLogs.map((log, index) => {
-                  const isHigh = log.riskScore >= 70;
-                  const isMed = log.riskScore >= 40 && log.riskScore < 70;
+              {isLoading ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-secondary)" }}>
+                    Loading activity history...
+                  </td>
+                </tr>
+              ) : logs.length > 0 ? (
+                logs.map((log, index) => {
+                  const isHigh = (log.riskScore || 0) >= 70 || log.severity === "CRITICAL" || log.severity === "HIGH";
+                  const isMed = ((log.riskScore || 0) >= 40 && (log.riskScore || 0) < 70) || log.severity === "MEDIUM";
                   return (
-                    <tr key={log.id || index}>
+                    <tr
+                      key={log.id || index}
+                      onClick={() => openActivityDetail(log)}
+                      style={{ cursor: "pointer" }}
+                    >
                       <td>
-                        <code className="audit-id-tag">
-                          {log.id || `ACT-${1000 + index}`}
-                        </code>
+                        <code className="audit-id-tag">{log.id}</code>
+                        <div style={{ fontSize: "12px", fontWeight: 600, marginTop: "4px" }}>
+                          {log.title || log.action}
+                        </div>
                       </td>
                       <td>
                         <div className="vector-cell">
-                          {getVectorIcon(log.vector)}
-                          <span>{log.vector}</span>
+                          {getVectorIcon(log.module || log.vector)}
+                          <span>{log.module_label || log.vector}</span>
                         </div>
                       </td>
                       <td>
                         <strong className="target-text" title={log.target}>
                           {log.target}
                         </strong>
+                        {log.description && (
+                          <div style={{ fontSize: "11px", color: "var(--text-secondary)", marginTop: "2px" }}>
+                            {log.description.slice(0, 80)}
+                          </div>
+                        )}
                       </td>
                       <td>
-                        <div className="hash-cell">
-                          <code>
-                            {log.hash
-                              ? `${log.hash.substring(0, 16)}...`
-                              : "SHA-256 Calculated"}
-                          </code>
+                        <div className="verdict-cell">
+                          {isHigh ? (
+                            <ShieldAlert size={14} style={{ color: "#ef4444" }} />
+                          ) : (
+                            <ShieldCheck size={14} style={{ color: "#10b981" }} />
+                          )}
+                          <span
+                            className={`verdict-pill ${
+                              isHigh ? "verdict-high" : isMed ? "verdict-med" : "verdict-clean"
+                            }`}
+                          >
+                            {(log.status || "completed").toUpperCase()} · {log.severity || "INFO"}
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className="risk-num">{log.riskScore ?? 0}/100</span>
+                      </td>
+                      <td>
+                        <div className="time-cell">
+                          <Clock size={12} style={{ color: "var(--text-secondary)" }} />
+                          <span>{log.timestamp || "Recent"}</span>
+                        </div>
+                      </td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                          {log.scan_id && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/reports/scan/${log.scan_id}`)}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                background: "rgba(56, 189, 248, 0.14)",
+                                border: "1px solid rgba(56, 189, 248, 0.4)",
+                                color: "#38bdf8",
+                                borderRadius: "6px",
+                                padding: "5px 9px",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <FileText size={12} />
+                              <span>Report</span>
+                            </button>
+                          )}
                           {log.hash && (
                             <button
                               type="button"
                               className="copy-btn"
                               onClick={() => copyToClipboard(log.hash)}
-                              title="Copy full SHA-256 hash"
+                              title="Copy identifier/hash"
                             >
                               {copiedHash === log.hash ? (
-                                <CheckCircle
-                                  size={12}
-                                  style={{ color: "#10b981" }}
-                                />
+                                <CheckCircle size={12} style={{ color: "#10b981" }} />
                               ) : (
                                 <Copy size={12} />
                               )}
                             </button>
                           )}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="verdict-cell">
-                          {isHigh ? (
-                            <ShieldAlert
-                              size={14}
-                              style={{ color: "#ef4444" }}
-                            />
-                          ) : (
-                            <ShieldCheck
-                              size={14}
-                              style={{ color: "#10b981" }}
-                            />
-                          )}
-                          <span
-                            className={`verdict-pill ${
-                              isHigh
-                                ? "verdict-high"
-                                : isMed
-                                  ? "verdict-med"
-                                  : "verdict-clean"
-                            }`}
-                          >
-                            {log.verdict}
-                          </span>
-                          <span className="risk-num">
-                            {log.riskScore || 0}/100
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="time-cell">
-                          <Clock size={12} style={{ color: "#64748b" }} />
-                          <span>{log.timestamp || "Recent"}</span>
                         </div>
                       </td>
                     </tr>
@@ -369,11 +536,11 @@ function History() {
               ) : (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     style={{
                       textAlign: "center",
                       padding: "50px 20px",
-                      color: "#64748b",
+                      color: "var(--text-secondary)",
                     }}
                   >
                     <Calendar
@@ -382,24 +549,94 @@ function History() {
                     />
                     <h4
                       style={{
-                        color: "#e2e8f0",
+                        color: "var(--text-primary)",
                         margin: "0 0 6px",
                         fontSize: "15px",
                       }}
                     >
-                      No Audit Records Found
+                      No Activity Records Found
                     </h4>
                     <p style={{ margin: 0, fontSize: "12.5px" }}>
-                      {searchQuery
-                        ? "No events match the search query or active filter."
-                        : "Perform a File, Web, Voice, or Endpoint scan to record new forensic telemetry."}
+                      {searchQuery || selectedModule !== "all" || statusFilter !== "all" || severityFilter !== "all"
+                        ? "No activities match the current filters."
+                        : "Perform a Web, File, Endpoint, Download, or Voice operation to see your activity history."}
                     </p>
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+
+          <div style={{ padding: "0 16px 14px" }}>
+            <Pagination
+              page={page}
+              pageSize={pageSize}
+              total={total}
+              totalPages={totalPages}
+              loading={isLoading}
+              onPageChange={(nextPage) => setPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setPage(1);
+              }}
+            />
+          </div>
         </div>
+
+        {selectedActivity && (
+          <div
+            onClick={() => setSelectedActivity(null)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(0,0,0,0.65)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 1200,
+              padding: "20px",
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                width: "100%",
+                maxWidth: "560px",
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: "12px",
+                padding: "20px",
+                color: "var(--text-primary)",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+                <h3 style={{ margin: 0, fontSize: "16px" }}>{selectedActivity.title || selectedActivity.action}</h3>
+                <button
+                  type="button"
+                  onClick={() => setSelectedActivity(null)}
+                  style={{ background: "transparent", border: "none", color: "var(--text-secondary)", cursor: "pointer" }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div style={{ fontSize: "13px", display: "grid", gap: "8px" }}>
+                <div><strong>ID:</strong> {selectedActivity.id}</div>
+                <div><strong>Module:</strong> {selectedActivity.module_label || selectedActivity.vector}</div>
+                <div><strong>Activity Type:</strong> {selectedActivity.activity_type}</div>
+                <div><strong>Status / Severity:</strong> {selectedActivity.status} / {selectedActivity.severity}</div>
+                <div><strong>Risk Score:</strong> {selectedActivity.riskScore ?? 0}/100</div>
+                <div><strong>Target:</strong> {selectedActivity.target}</div>
+                {selectedActivity.hash && (
+                  <div style={{ wordBreak: "break-all" }}><strong>Identifier / Hash:</strong> <code>{selectedActivity.hash}</code></div>
+                )}
+                {selectedActivity.description && (
+                  <div><strong>Description:</strong> {selectedActivity.description}</div>
+                )}
+                <div><strong>Timestamp:</strong> {selectedActivity.timestamp}</div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

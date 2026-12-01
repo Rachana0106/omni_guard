@@ -10,7 +10,6 @@ import {
   AlertTriangle,
   LogOut,
   History,
-  FileWarning,
   Camera,
   Key,
   Lock,
@@ -28,12 +27,13 @@ import {
   QrCode,
   Trash2,
   Download,
-  ShieldAlert,
-  Sparkles,
   X,
   Upload,
+  MessageSquare,
+  Star,
 } from "lucide-react";
 import "./Profile.css";
+import { API_BASE } from "../services/api";
 
 // Built-in Cyber Avatar Presets for SOC Operators
 const CYBER_AVATARS = [
@@ -70,24 +70,94 @@ function Profile() {
 
   // Active Profile Navigation Tab
   const [activeTab, setActiveTab] = useState("identity");
+  const [feedbackCategory, setFeedbackCategory] = useState("General Feedback");
+  const [feedbackSubject, setFeedbackSubject] = useState("");
+  const [feedbackMessage, setFeedbackMessage] = useState("");
+  const [feedbackRating, setFeedbackRating] = useState(5);
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackStatusMsg, setFeedbackStatusMsg] = useState(null);
+  const [myFeedbackList, setMyFeedbackList] = useState([]);
 
-  // Profile State
+  // Secure Auth Header Generator
+  const getAuthHeaders = (extra = {}) => {
+    const token = localStorage.getItem("omniToken") || sessionStorage.getItem("omniAdminToken") || "";
+    const headers = { ...extra };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+  };
+
+  const loadMyFeedback = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/feedback/my`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setMyFeedbackList(data.feedback || []);
+      }
+    } catch {
+      // ignore if offline
+    }
+  };
+
+  useEffect(() => {
+    Promise.resolve().then(() => loadMyFeedback());
+  }, []);
+
+  const handleSubmitProfileFeedback = async (e) => {
+    e.preventDefault();
+    if (!feedbackSubject.trim() || !feedbackMessage.trim()) {
+      setFeedbackStatusMsg({ type: "error", text: "Subject and detailed feedback message are required." });
+      return;
+    }
+    setFeedbackSubmitting(true);
+    setFeedbackStatusMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/feedback`, {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          name: profile.name || "User",
+          email: profile.email || "",
+          category: feedbackCategory,
+          subject: feedbackSubject.trim(),
+          rating: feedbackRating || null,
+          message: feedbackMessage.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Unable to submit feedback.");
+      }
+      setFeedbackStatusMsg({ type: "success", text: data.message || "Feedback submitted successfully." });
+      setFeedbackSubject("");
+      setFeedbackMessage("");
+      setFeedbackRating(5);
+      await loadMyFeedback();
+    } catch (err) {
+      setFeedbackStatusMsg({ type: "error", text: err.message || "Failed to submit feedback." });
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  };
+
+  // Profile State (sourced from storedUser and live /auth/me)
   const [profile, setProfile] = useState({
-    name: storedUser.name || "Rachana Makwana",
-    email: storedUser.email || "rachana@omni-guard.local",
-    phone: storedUser.phone || "+91 98765 43210",
-    role_title: storedUser.role_title || (isDemo ? "Demo Evaluator" : "Lead Incident Responder"),
-    organization: storedUser.organization || "OMNI Defense Cyber Command",
-    location: storedUser.location || "Ahmedabad, India",
-    bio: storedUser.bio || "Certified Cyber Defense Operator specializing in threat intelligence, heuristic triage, and automated endpoint defense.",
+    name: storedUser.name || "Security Operator",
+    email: storedUser.email || "",
+    phone: storedUser.phone || "",
+    role_title: storedUser.role_title || (isDemo ? "Demo Evaluator" : "Security Analyst"),
+    organization: storedUser.organization || "",
+    location: storedUser.location || "",
+    bio: storedUser.bio || "",
     avatar_url: storedUser.avatar_url || null,
     two_factor_enabled: storedUser.two_factor_enabled || false,
     auth_provider: storedUser.provider || "local",
     has_password: storedUser.has_password ?? true,
-    api_token: storedUser.api_token || "omni_sec_live_98f2178ad0c4",
-    security_score: isDemo ? 65 : 85,
-    memberSince: "September 2026",
-    lastLogin: "Today, 11:42 PM",
+    api_token: storedUser.api_token || "",
+    security_score: storedUser.security_score ?? 0,
+    memberSince: storedUser.created_at ? new Date(storedUser.created_at).toLocaleDateString() : "—",
+    lastLogin: storedUser.last_login_at ? new Date(storedUser.last_login_at).toLocaleString() : "—",
   });
 
   // Edit Form Fields
@@ -181,21 +251,13 @@ function Profile() {
     },
   ]);
 
-  // Secure Auth Header Generator
-  const getAuthHeaders = (extra = {}) => {
-    const token = localStorage.getItem("omniToken") || sessionStorage.getItem("omniAdminToken") || "";
-    const headers = { ...extra };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-    return headers;
-  };
-
   // Load Real Profile from Backend on Mount
   useEffect(() => {
     const fetchProfile = async () => {
       if (!storedUser.email) return;
       try {
         const res = await fetch(
-          `http://localhost:8000/api/profile?email=${encodeURIComponent(
+          `${API_BASE}/api/profile?email=${encodeURIComponent(
             storedUser.email,
           )}`,
           { headers: getAuthHeaders() }
@@ -220,11 +282,11 @@ function Profile() {
           }));
 
           setEditForm({
-            name: data.name || storedUser.name || "Rachana Makwana",
-            phone: data.phone || "+91 98765 43210",
+            name: data.name || storedUser.name || "Security Operator",
+            phone: data.phone || "",
             role_title: data.role_title || "Security Analyst",
-            organization: data.organization || "OMNI Defense Cyber Command",
-            location: data.location || "Ahmedabad, India",
+            organization: data.organization || "",
+            location: data.location || "",
             bio: data.bio || "",
           });
         }
@@ -259,7 +321,7 @@ function Profile() {
         two_factor_enabled: profile.two_factor_enabled,
       };
 
-      const res = await fetch("http://localhost:8000/api/profile/update", {
+      const res = await fetch(`${API_BASE}/api/profile/update`, {
         method: "POST",
         headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload),
@@ -334,7 +396,7 @@ function Profile() {
 
     // Sync to backend
     try {
-      await fetch("http://localhost:8000/api/profile/update", {
+      await fetch(`${API_BASE}/api/profile/update`, {
         method: "POST",
         headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -449,7 +511,7 @@ function Profile() {
 
     try {
       const res = await fetch(
-        "http://localhost:8000/api/profile/change-password",
+        `${API_BASE}/api/profile/change-password`,
         {
           method: "POST",
           headers: getAuthHeaders({ "Content-Type": "application/json" }),
@@ -510,7 +572,7 @@ function Profile() {
     }));
 
     try {
-      await fetch("http://localhost:8000/api/profile/update", {
+      await fetch(`${API_BASE}/api/profile/update`, {
         method: "POST",
         headers: getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -534,7 +596,7 @@ function Profile() {
 
     try {
       const res = await fetch(
-        "http://localhost:8000/api/profile/regenerate-token",
+        `${API_BASE}/api/profile/regenerate-token`,
         {
           method: "POST",
           headers: getAuthHeaders({ "Content-Type": "application/json" }),
@@ -597,7 +659,7 @@ function Profile() {
 
   // Password strength calculator
   const calculatePasswordStrength = (pwd) => {
-    if (!pwd) return { score: 0, label: "None", color: "#64748b" };
+    if (!pwd) return { score: 0, label: "None", color: "var(--text-secondary)" };
     let points = 0;
     if (pwd.length >= 8) points++;
     if (pwd.length >= 12) points++;
@@ -756,6 +818,14 @@ function Profile() {
           >
             <Laptop size={15} />
             <span>Sessions & Audit Trail</span>
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${activeTab === "feedback" ? "active" : ""}`}
+            onClick={() => setActiveTab("feedback")}
+          >
+            <MessageSquare size={15} />
+            <span>Feedback</span>
           </button>
         </div>
 
@@ -1306,7 +1376,7 @@ function Profile() {
               <div className="api-usage-snippet">
                 <h4>Automated Inspection CLI Header Example:</h4>
                 <pre>
-{`curl -X POST "http://localhost:8000/api/telemetry/web-scan" \\
+{`curl -X POST "${API_BASE || "https://your-backend.onrender.com"}/api/telemetry/web-scan" \\
   -H "Authorization: Bearer ${profile.api_token}" \\
   -H "Content-Type: application/json" \\
   -d '{"url": "https://suspicious-domain.xyz"}'`}
@@ -1476,6 +1546,137 @@ function Profile() {
             </div>
           </div>
         )}
+
+        {/* TAB 5: USER FEEDBACK */}
+        {activeTab === "feedback" && (
+          <div className="tab-pane">
+            <div className="profile-card full-width">
+              <div className="card-title">
+                <MessageSquare size={18} className="text-red" />
+                <div>
+                  <h3>Submit Platform Feedback</h3>
+                  <p className="card-subtitle">
+                    Share bug reports, feature requests, UI/UX suggestions, or AI Copilot feedback directly with OMNI-GUARD administrators.
+                  </p>
+                </div>
+              </div>
+
+              {feedbackStatusMsg && (
+                <div
+                  className={`status-message-banner ${feedbackStatusMsg.type === "success" ? "success" : "error"}`}
+                  style={{ marginBottom: "14px" }}
+                >
+                  {feedbackStatusMsg.text}
+                </div>
+              )}
+
+              <form onSubmit={handleSubmitProfileFeedback} style={{ display: "grid", gap: "14px" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "14px" }}>
+                  <div className="form-group">
+                    <label>Feedback Category *</label>
+                    <select
+                      value={feedbackCategory}
+                      onChange={(e) => setFeedbackCategory(e.target.value)}
+                    >
+                      <option value="General Feedback">General Feedback</option>
+                      <option value="Bug Report">Bug Report</option>
+                      <option value="Feature Request">Feature Request</option>
+                      <option value="UI/UX Suggestion">UI/UX Suggestion</option>
+                      <option value="AI Chatbot Feedback">AI Chatbot Feedback</option>
+                      <option value="Security Issue">Security Issue</option>
+                    </select>
+                  </div>
+
+                  <div className="form-group">
+                    <label>Optional Rating ({feedbackRating || 0} / 5)</label>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", paddingTop: "8px" }}>
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <button
+                          key={star}
+                          type="button"
+                          onClick={() => setFeedbackRating(feedbackRating === star ? null : star)}
+                          style={{ background: "none", border: "none", cursor: "pointer", padding: 0 }}
+                          title={`Rate ${star} of 5`}
+                        >
+                          <Star
+                            size={20}
+                            color={feedbackRating && star <= feedbackRating ? "#f59e0b" : "var(--text-secondary)"}
+                            fill={feedbackRating && star <= feedbackRating ? "#f59e0b" : "transparent"}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="form-group">
+                  <label>Subject *</label>
+                  <input
+                    type="text"
+                    required
+                    value={feedbackSubject}
+                    onChange={(e) => setFeedbackSubject(e.target.value)}
+                    placeholder="Brief summary of your feedback..."
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label>Detailed Feedback *</label>
+                  <textarea
+                    rows={4}
+                    required
+                    value={feedbackMessage}
+                    onChange={(e) => setFeedbackMessage(e.target.value)}
+                    placeholder="Describe what worked well, any issue encountered, or your suggestion..."
+                  />
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button type="submit" className="btn-save-profile" disabled={feedbackSubmitting}>
+                    <Save size={14} />
+                    <span>{feedbackSubmitting ? "Submitting..." : "Submit Feedback"}</span>
+                  </button>
+                </div>
+              </form>
+
+              {myFeedbackList.length > 0 && (
+                <div style={{ marginTop: "24px", borderTop: "1px solid var(--border-subtle)", paddingTop: "16px" }}>
+                  <h4 style={{ margin: "0 0 12px", fontSize: "14px", color: "var(--text-primary)" }}>
+                    Your Submitted Feedback ({myFeedbackList.length})
+                  </h4>
+                  <div style={{ display: "grid", gap: "10px" }}>
+                    {myFeedbackList.map((fb) => (
+                      <div
+                        key={fb.id}
+                        style={{
+                          background: "var(--bg-surface-deep)",
+                          border: "1px solid var(--border-subtle)",
+                          borderRadius: "8px",
+                          padding: "12px 14px",
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>
+                            {fb.subject}
+                          </strong>
+                          <span style={{ fontSize: "11px", fontWeight: 600, color: fb.status === "Resolved" ? "#10b981" : fb.status === "Reviewed" ? "#3b82f6" : "#f59e0b" }}>
+                            {fb.status}
+                          </span>
+                        </div>
+                        <small style={{ color: "var(--text-secondary)", fontSize: "11.5px", display: "block", marginTop: "3px" }}>
+                          {fb.category} • {fb.rating ? `${fb.rating}/5 ★ • ` : ""}{new Date(fb.created_at).toLocaleString()}
+                        </small>
+                        <p style={{ margin: "6px 0 0", fontSize: "12.5px", color: "var(--text-primary)" }}>
+                          {fb.message}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* MODAL: AVATAR PICKER & UPLOADER */}
@@ -1571,7 +1772,7 @@ function Profile() {
             </div>
 
             <div className="modal-body">
-              <p style={{ fontSize: "13px", color: "#94a3b8", margin: "0 0 16px" }}>
+              <p style={{ fontSize: "13px", color: "var(--text-secondary)", margin: "0 0 16px" }}>
                 Scan this QR code with your authenticator app (Google Authenticator,
                 1Password, Authy), then enter the 6-digit verification code below:
               </p>

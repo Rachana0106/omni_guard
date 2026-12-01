@@ -40,8 +40,8 @@ function FormattedMessage({ text }) {
                 margin: "8px 0",
                 borderRadius: "6px",
                 overflow: "hidden",
-                border: "1px solid rgba(255,255,255,0.1)",
-                background: "#08090d",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface-deep)",
               }}
             >
               {lang && (
@@ -49,9 +49,9 @@ function FormattedMessage({ text }) {
                   style={{
                     padding: "3px 8px",
                     fontSize: "10px",
-                    color: "#9ca3af",
-                    background: "rgba(255,255,255,0.04)",
-                    borderBottom: "1px solid rgba(255,255,255,0.06)",
+                    color: "var(--text-secondary)",
+                    background: "var(--bg-surface)",
+                    borderBottom: "1px solid var(--border-subtle)",
                     fontFamily: "monospace",
                   }}
                 >
@@ -59,6 +59,7 @@ function FormattedMessage({ text }) {
                 </div>
               )}
               <pre
+                className="copilot-code-pre"
                 style={{
                   margin: 0,
                   padding: "8px 10px",
@@ -84,7 +85,7 @@ function FormattedMessage({ text }) {
 
               const formattedLine = line.split(/(\*\*.*?\*\*)/g).map((seg, sIdx) => {
                 if (seg.startsWith("**") && seg.endsWith("**")) {
-                  return <strong key={sIdx} style={{ color: "#fff", fontWeight: "700" }}>{seg.slice(2, -2)}</strong>;
+                  return <strong key={sIdx} style={{ color: "var(--text-primary)", fontWeight: "700" }}>{seg.slice(2, -2)}</strong>;
                 }
                 return seg;
               });
@@ -344,13 +345,13 @@ export default function OmniCopilotDrawer() {
             <>
               <AlertCircle size={13} color="#ff4444" />
               <span>Target:</span>
-              <strong style={{ color: "#fff" }}>{activeResultSummary}</strong>
+              <strong style={{ color: "var(--text-primary)" }}>{activeResultSummary}</strong>
             </>
           ) : (
             <>
               <Activity size={13} color="#4ade80" />
               <span>Monitoring:</span>
-              <strong style={{ color: "#fff" }}>{activePageContext?.page || "General SOC"}</strong>
+              <strong style={{ color: "var(--text-primary)" }}>{activePageContext?.page || "General SOC"}</strong>
             </>
           )}
         </div>

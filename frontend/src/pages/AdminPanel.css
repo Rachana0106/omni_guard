@@ -506,7 +506,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  background: #090b10;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: var(--admin-text-muted);
   padding: 6px 12px;
@@ -571,7 +571,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  background: #07080c;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   padding: 7px 12px;
@@ -600,7 +600,7 @@
 }
 
 .iam-table th {
-  background: #090b10;
+  background: var(--bg-surface-deep);
   color: var(--admin-text-dim);
   text-transform: uppercase;
   font-size: 10.5px;
@@ -794,7 +794,7 @@
 
 .role-select-box {
   width: 100%;
-  background: #07080c;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(245, 158, 11, 0.3);
   border-radius: 8px;
   color: #fff;
@@ -924,7 +924,7 @@
 }
 
 .btn-sentinel-action {
-  background: #090b10;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   padding: 7px 14px;
@@ -977,7 +977,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #090b10;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(245, 158, 11, 0.4);
   color: var(--admin-gold);
   padding: 5px 12px;
@@ -1001,7 +1001,7 @@
 .admin-form-group input,
 .admin-form-group select {
   width: 100%;
-  background: #07080c;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
   padding: 9px 12px;

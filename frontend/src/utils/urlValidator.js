@@ -51,7 +51,7 @@ function checkIpv4Restrictions(ipStr) {
     return { isIp: false };
   }
 
-  const [a, b, c, d] = parts;
+  const [a, b] = parts;
 
   // 127.0.0.0/8 - Loopback
   if (a === 127) {

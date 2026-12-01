@@ -1,28 +1,34 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Navigate, Route, Routes } from "react-router";
 import Login from "./pages/Login";
 import ForgotPassword from "./pages/ForgotPassword";
 import AuthTransition from "./pages/AuthTransition";
-import Dashboard from "./pages/Dashboard";
-import Profile from "./pages/Profile";
-import AdminPanel from "./pages/AdminPanel";
-import AdminGuard from "./components/AdminGuard";
-import Settings from "./pages/Settings";
-import Feedback from "./pages/Feedback";
-import ThreatCenter from "./pages/ThreatCenter";
-import WebProtection from "./pages/WebProtection";
-import FileProtection from "./pages/FileProtection";
-import VoiceProtection from "./pages/VoiceProtection";
-import EndpointMonitor from "./pages/EndpointMonitor";
-import Reports from "./pages/Reports";
-import History from "./pages/History";
-import OmniCopilot from "./pages/OmniCopilot";
 import { CopilotProvider } from "./context/CopilotContext";
+import { RealtimeProvider } from "./context/RealtimeContext";
 import OmniCopilotDrawer from "./components/OmniCopilotDrawer";
+import AuthenticatedLayout from "./components/AuthenticatedLayout";
+import ErrorBoundary from "./components/ErrorBoundary";
+
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const Profile = lazy(() => import("./pages/Profile"));
+const AdminPanel = lazy(() => import("./pages/AdminPanel"));
+const AdminGuard = lazy(() => import("./components/AdminGuard"));
+const Settings = lazy(() => import("./pages/Settings"));
+const Feedback = lazy(() => import("./pages/Feedback"));
+const ThreatCenter = lazy(() => import("./pages/ThreatCenter"));
+const WebProtection = lazy(() => import("./pages/WebProtection"));
+const FileProtection = lazy(() => import("./pages/FileProtection"));
+const VoiceProtection = lazy(() => import("./pages/VoiceProtection"));
+const EndpointMonitor = lazy(() => import("./pages/EndpointMonitor"));
+const Reports = lazy(() => import("./pages/Reports"));
+const IndividualScanReport = lazy(() => import("./pages/IndividualScanReport"));
+const History = lazy(() => import("./pages/History"));
+const OmniCopilot = lazy(() => import("./pages/OmniCopilot"));
+const EmailIntelligence = lazy(() => import("./pages/EmailIntelligence"));
 
 function ProtectedRoute({ children }) {
   const [expired, setExpired] = useState(false);
-  const loggedIn = localStorage.getItem("omniLoggedIn") === "true";
+  const loggedIn = localStorage.getItem("omniLoggedIn") === "true" && Boolean(localStorage.getItem("omniToken"));
   const isDemo = localStorage.getItem("omniDemoActive") === "true";
   const demoExpiresAt = Number(localStorage.getItem("omniDemoExpiresAt"));
 
@@ -47,13 +53,16 @@ function ProtectedRoute({ children }) {
     return <Navigate to="/" replace />;
   }
 
-  return children;
+  return <AuthenticatedLayout>{children}</AuthenticatedLayout>;
 }
 
 function App() {
   return (
-    <CopilotProvider>
-      <Routes>
+    <ErrorBoundary>
+      <RealtimeProvider>
+        <CopilotProvider>
+          <Suspense fallback={<div style={{ padding: "2rem", color: "#94a3b8" }}>Loading OMNI-GUARD module...</div>}>
+            <Routes>
       <Route path="/" element={<Login />} />
       <Route path="/forgot-password" element={<ForgotPassword />} />
       <Route path="/auth-success" element={<AuthTransition />} />
@@ -93,6 +102,11 @@ function App() {
       />
 
       <Route
+        path="/malware-analysis"
+        element={<Navigate to="/file-protection" replace />}
+      />
+
+      <Route
         path="/voice-protection"
         element={
           <ProtectedRoute>
@@ -115,6 +129,15 @@ function App() {
         element={
           <ProtectedRoute>
             <Reports />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/reports/scan/:scanId"
+        element={
+          <ProtectedRoute>
+            <IndividualScanReport />
           </ProtectedRoute>
         }
       />
@@ -162,12 +185,31 @@ function App() {
           </ProtectedRoute>
         }
       />
+      <Route
+        path="/email-intelligence"
+        element={
+          <ProtectedRoute>
+            <EmailIntelligence />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/email-header"
+        element={
+          <ProtectedRoute>
+            <EmailIntelligence />
+          </ProtectedRoute>
+        }
+      />
       <Route path="/feedback" element={<Feedback />} />
 
       <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
-    <OmniCopilotDrawer />
-  </CopilotProvider>
+            </Routes>
+          </Suspense>
+      <OmniCopilotDrawer />
+        </CopilotProvider>
+      </RealtimeProvider>
+    </ErrorBoundary>
   );
 }
 

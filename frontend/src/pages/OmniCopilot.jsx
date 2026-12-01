@@ -11,11 +11,7 @@ import {
   ArrowLeft,
   Cpu,
   Terminal,
-  ShieldCheck,
-  ShieldAlert,
-  Layers,
   Code2,
-  Activity,
   Zap,
   Globe2,
   FileSearch,
@@ -25,6 +21,7 @@ import {
   Check,
 } from "lucide-react";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import { useTheme } from "../context/ThemeContext";
 
 // Markdown / Code Block Renderer
 function MessageContent({ text }) {
@@ -55,8 +52,8 @@ function MessageContent({ text }) {
                 margin: "12px 0",
                 borderRadius: "8px",
                 overflow: "hidden",
-                border: "1px solid rgba(255,255,255,0.12)",
-                background: "#08090d",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface-deep)",
               }}
             >
               <div
@@ -66,9 +63,9 @@ function MessageContent({ text }) {
                   justifyContent: "space-between",
                   padding: "5px 12px",
                   fontSize: "11px",
-                  color: "#9ca3af",
-                  background: "rgba(255,255,255,0.04)",
-                  borderBottom: "1px solid rgba(255,255,255,0.06)",
+                  color: "var(--text-secondary)",
+                  background: "var(--bg-surface)",
+                  borderBottom: "1px solid var(--border-subtle)",
                   fontFamily: "monospace",
                 }}
               >
@@ -117,7 +114,7 @@ function MessageContent({ text }) {
               const formattedLine = line.split(/(\*\*.*?\*\*)/g).map((seg, sIdx) => {
                 if (seg.startsWith("**") && seg.endsWith("**")) {
                   return (
-                    <strong key={sIdx} style={{ color: "#fff", fontWeight: "700" }}>
+                    <strong key={sIdx} style={{ color: "var(--text-primary)", fontWeight: "700" }}>
                       {seg.slice(2, -2)}
                     </strong>
                   );
@@ -163,6 +160,7 @@ export default function OmniCopilot() {
   } = useCopilot();
 
   const messagesEndRef = useRef(null);
+  const { isLight } = useTheme();
 
   // Register page context for the central intelligence engine
   usePageCopilotContext({
@@ -196,7 +194,7 @@ export default function OmniCopilot() {
         display: "flex",
         flexDirection: "column",
         height: "100vh",
-        backgroundColor: "#0a0b10",
+        backgroundColor: "var(--bg-surface-deep)",
         color: "#f5f5f5",
         fontFamily: "Inter, Arial, sans-serif",
         overflow: "hidden",
@@ -209,7 +207,7 @@ export default function OmniCopilot() {
           alignItems: "center",
           justifyContent: "space-between",
           padding: "12px 24px",
-          backgroundColor: "#11131a",
+          backgroundColor: "var(--bg-surface-subtle)",
           borderBottom: "1px solid rgba(214, 45, 45, 0.25)",
           boxShadow: "0 4px 20px rgba(0,0,0,0.5)",
           zIndex: 10,
@@ -225,7 +223,7 @@ export default function OmniCopilot() {
               gap: "8px",
               padding: "7px 14px",
               backgroundColor: "rgba(255,255,255,0.06)",
-              border: "1px solid rgba(255,255,255,0.1)",
+              border: "1px solid var(--border-subtle)",
               borderRadius: "8px",
               color: "#dcdcdc",
               cursor: "pointer",
@@ -248,7 +246,7 @@ export default function OmniCopilot() {
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                backgroundColor: "#000",
+                backgroundColor: "var(--bg-surface)",
                 boxShadow: "0 0 12px rgba(214,45,45,0.4)",
               }}
             >
@@ -272,17 +270,17 @@ export default function OmniCopilot() {
                   style={{
                     fontSize: "10px",
                     fontWeight: "600",
-                    color: "#a7abb3",
+                    color: "var(--text-secondary)",
                     padding: "2px 8px",
-                    background: "rgba(255,255,255,0.06)",
+                    background: "var(--bg-surface-deep)",
                     borderRadius: "12px",
-                    border: "1px solid rgba(255,255,255,0.1)",
+                    border: "1px solid var(--border-subtle)",
                   }}
                 >
                   SOC Intelligence
                 </span>
               </h1>
-              <p style={{ margin: 0, fontSize: "11px", color: "#a7abb3" }}>
+              <p style={{ margin: 0, fontSize: "11px", color: "var(--text-secondary)" }}>
                 Unified Multi-Layered Threat Defense & Diagnostic Engine
               </p>
             </div>
@@ -386,8 +384,8 @@ export default function OmniCopilot() {
         <aside
           style={{
             width: "320px",
-            backgroundColor: "#0d0f17",
-            borderRight: "1px solid rgba(255, 255, 255, 0.08)",
+            backgroundColor: "var(--bg-surface-subtle)",
+            borderRight: "1px solid var(--border-subtle)",
             padding: "20px",
             display: "flex",
             flexDirection: "column",
@@ -563,7 +561,7 @@ export default function OmniCopilot() {
                     padding: "8px 10px",
                     borderRadius: "6px",
                     backgroundColor: "rgba(255, 255, 255, 0.04)",
-                    border: "1px solid rgba(255, 255, 255, 0.08)",
+                    border: "1px solid var(--border-subtle)",
                     color: "#d1d5db",
                     fontSize: "11.5px",
                     cursor: "pointer",
@@ -583,7 +581,7 @@ export default function OmniCopilot() {
             flex: 1,
             display: "flex",
             flexDirection: "column",
-            backgroundColor: "#090a0f",
+            backgroundColor: "var(--bg-surface-deep)",
           }}
         >
           {/* Conversation List */}
@@ -617,7 +615,7 @@ export default function OmniCopilot() {
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: "#000",
+                      backgroundColor: "var(--bg-surface)",
                       flexShrink: 0,
                     }}
                   >
@@ -626,16 +624,20 @@ export default function OmniCopilot() {
                 )}
 
                 <div
+                  className={`copilot-page-bubble ${m.sender === "user" ? "user-bubble" : "ai-bubble"}`}
                   style={{
                     backgroundColor:
-                      m.sender === "user" ? "#310d12" : "rgba(23, 25, 33, 0.95)",
+                      m.sender === "user"
+                        ? (isLight ? "#EFF6FF" : "#310d12")
+                        : (isLight ? "#FFFFFF" : "rgba(23, 25, 33, 0.95)"),
                     border:
                       m.sender === "user"
-                        ? "1px solid rgba(214, 45, 45, 0.5)"
-                        : "1px solid rgba(255, 255, 255, 0.08)",
+                        ? (isLight ? "1px solid #BFDBFE" : "1px solid rgba(214, 45, 45, 0.5)")
+                        : "1px solid var(--border-subtle)",
                     borderRadius: "12px",
                     padding: "14px 18px",
-                    boxShadow: "0 4px 16px rgba(0,0,0,0.3)",
+                    boxShadow: isLight ? "0 2px 10px rgba(15, 23, 42, 0.05)" : "0 4px 16px rgba(0,0,0,0.3)",
+                    color: "var(--text-primary)",
                   }}
                 >
                   <div
@@ -742,7 +744,7 @@ export default function OmniCopilot() {
               display: "flex",
               gap: "8px",
               padding: "10px 32px",
-              backgroundColor: "#0d0f17",
+              backgroundColor: "var(--bg-surface-subtle)",
               borderTop: "1px solid rgba(255, 255, 255, 0.06)",
               overflowX: "auto",
             }}
@@ -759,7 +761,7 @@ export default function OmniCopilot() {
                   gap: "6px",
                   backgroundColor: "rgba(23, 25, 33, 0.9)",
                   border: "1px solid rgba(214, 45, 45, 0.3)",
-                  color: "#e5e7eb",
+                  color: "var(--text-primary)",
                   fontSize: "12px",
                   padding: "6px 14px",
                   borderRadius: "20px",
@@ -784,7 +786,7 @@ export default function OmniCopilot() {
               alignItems: "center",
               gap: "12px",
               padding: "16px 32px",
-              backgroundColor: "#11131a",
+              backgroundColor: "var(--bg-surface-subtle)",
               borderTop: "1px solid rgba(214, 45, 45, 0.25)",
             }}
           >
@@ -800,11 +802,11 @@ export default function OmniCopilot() {
               disabled={isThinking}
               style={{
                 flex: 1,
-                backgroundColor: "#07080d",
-                border: "1px solid rgba(255, 255, 255, 0.12)",
+                backgroundColor: "var(--bg-surface-deep)",
+                border: "1px solid var(--border-subtle)",
                 borderRadius: "10px",
                 padding: "12px 16px",
-                color: "#fff",
+                color: "var(--text-primary)",
                 fontSize: "13.5px",
                 outline: "none",
               }}
@@ -819,11 +821,11 @@ export default function OmniCopilot() {
                 borderRadius: "10px",
                 backgroundColor: isListening
                   ? "rgba(214, 45, 45, 0.3)"
-                  : "rgba(255, 255, 255, 0.06)",
+                  : "var(--bg-surface-deep)",
                 border: isListening
                   ? "1px solid #ff4444"
-                  : "1px solid rgba(255, 255, 255, 0.12)",
-                color: isListening ? "#ff4444" : "#9ca3af",
+                  : "1px solid var(--border-subtle)",
+                color: isListening ? "#ff4444" : "var(--text-secondary)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",

@@ -47,10 +47,8 @@ PROJECT_KNOWLEDGE = {
         "database": f"{get_database_engine_name()} with SQLAlchemy 2.0 ORM",
         "authentication": "PBKDF2/bcrypt/argon2, JWT tokens, Google OAuth, Starlette session middleware",
         "rbac_levels": [
-            "Super Admin (Level 5) - Full platform control & process termination",
-            "Incident Responder (Level 4) - Threat containment & quarantine actions",
-            "Security Analyst (Level 3) - Telemetry analysis & scan inspections",
-            "Compliance Auditor (Level 2) - Read-only governance & audit trails"
+            "Admin - Unified platform administration (3 authorized accounts: Rachana, Hasti, Ridhish)",
+            "User - Standard security operator access with per-user data isolation"
         ]
     },
     "security_modules": {
@@ -81,8 +79,8 @@ PROJECT_KNOWLEDGE = {
         },
         "Admin Console": {
             "route": "/admin",
-            "capabilities": "Gated by Master Password (default: OmniAdmin@2026!), designated 3 Super Admins (Hasti, Ridhish, Rachana), daemon lifecycle, host process task killswitch, socket firewall IP blocking.",
-            "api": "POST /api/admin/verify-access, POST /api/admin/process/kill, POST /api/admin/firewall/ip"
+            "capabilities": "Unified Admin dashboard for the 3 authorized Admin accounts (Rachana, Hasti, Ridhish), user management, daemon controls, firewall IP blocking, and feedback triage.",
+            "api": "POST /api/admin/verify-access, GET /api/admin/users, GET /api/admin/feedback"
         },
         "System Protection": {
             "route": "/dashboard",
@@ -93,6 +91,11 @@ PROJECT_KNOWLEDGE = {
             "route": "/dashboard",
             "capabilities": "Controlled loopback HTTP/CONNECT forward proxy (127.0.0.1:8899), anti-open-proxy enforcement, Anti-SSRF filtering (blocking RFC1918 subnets and cloud metadata), transparent HTTPS tunneling, resource limits, and live connection telemetry.",
             "api": "GET /api/proxy/status, POST /api/proxy/action"
+        },
+        "Email Intelligence": {
+            "route": "/email-intelligence",
+            "capabilities": "Full .eml/raw email & RFC 5322 header forensics, SPF/DKIM/DMARC & domain alignment inspection, spoofing & BEC detection, URL & attachment inspection, PDF reporting, and Copilot-assisted investigation.",
+            "api": "POST /api/email/analyze, POST /api/email/upload, GET /api/email/scans, GET /api/email/reports/{id}/pdf, POST /api/email/copilot/chat"
         }
     }
 }
@@ -112,7 +115,9 @@ def detect_user_intent(query: str, page_context: Optional[Dict[str, Any]] = None
     # 1. Report / Result Explanation Intent
 
     if any(k in q for k in ["this result", "why is this", "is this safe", "is it safe", "what does this mean",
-                           "explain result", "explain findings", "score", "entropy", "finding", "verdict"]):
+                           "explain result", "explain findings", "score", "entropy", "finding", "verdict",
+                           "explain this email", "spf", "dkim", "dmarc", "suspicious sender", "suspicious url",
+                           "attachment", "incident summary", "compare previous", "recommend security"]):
         return "REPORT_EXPLANATION"
 
     # 2. Code Debugging / Error Intent
@@ -193,6 +198,32 @@ def dissect_scan_result(result_data: Any, page_name: str) -> Dict[str, Any]:
         if "recommendations" in result_data:
             dissection["countermeasures"].extend(result_data["recommendations"])
 
+        # Email Intelligence Results
+        if "scan_uid" in result_data or "authentication" in result_data or "spoofing_indicators" in result_data:
+            dissection["score"] = result_data.get("risk_score")
+            dissection["verdict"] = f"{result_data.get('risk_classification', '')} ({result_data.get('verdict', '')})".strip()
+            if result_data.get("subject"):
+                dissection["evidence"].append(f"Subject: {result_data['subject']}")
+            if result_data.get("sender"):
+                dissection["evidence"].append(f"Sender: {result_data['sender']} (Domain: {result_data.get('sender_domain')})")
+            auth = result_data.get("authentication") or {}
+            if auth:
+                dissection["evidence"].append(
+                    f"Auth: SPF={auth.get('spf', {}).get('status', 'MISSING')}, "
+                    f"DKIM={auth.get('dkim', {}).get('status', 'MISSING')}, "
+                    f"DMARC={auth.get('dmarc', {}).get('status', 'MISSING')}, "
+                    f"Alignment={result_data.get('domain_alignment', 'INCONCLUSIVE')}"
+                )
+            for f in (result_data.get("findings") or [])[:12]:
+                if isinstance(f, dict):
+                    dissection["findings"].append(f"[{f.get('severity')}] {f.get('title')}: {f.get('evidence')}")
+            for u in (result_data.get("urls") or [])[:8]:
+                if isinstance(u, dict) and u.get("risk_level") in ("MEDIUM", "HIGH", "CRITICAL"):
+                    dissection["findings"].append(f"URL [{u.get('risk_level')}] {u.get('domain')}: {u.get('findings_summary')}")
+            for a in (result_data.get("attachments") or [])[:6]:
+                if isinstance(a, dict):
+                    dissection["evidence"].append(f"Attachment '{a.get('filename')}' [{a.get('risk_level')}]: {a.get('findings_summary')}")
+
         # Endpoint Results
         if "cpuUsage" in result_data:
             dissection["evidence"].append(f"CPU Load: {result_data['cpuUsage']}, RAM: {result_data.get('ramUsage')}")
@@ -246,11 +277,19 @@ def execute_authorized_tool(tool_name: str, arguments: Dict[str, Any]) -> Dict[s
 # CORE INTELLIGENCE PIPELINE: OMNI COPILOT
 # =====================================================================
 class OmniCopilotEngine:
-    def __init__(self, groq_api_key: Optional[str] = None, groq_model: str = "openai/gpt-oss-20b"):
-        self.groq_api_key = groq_api_key or os.getenv("GROQ_API_KEY", "").strip()
-        self.groq_model = groq_model or "openai/gpt-oss-20b"
-        self.ollama_endpoint = "http://localhost:11434/api/chat"
-        self.ollama_model = "llama3.2:3b"
+    def __init__(self, groq_api_key: Optional[str] = None, groq_model: Optional[str] = None):
+        self._explicit_groq_key = groq_api_key
+        self.groq_model = groq_model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        self.ollama_endpoint = os.getenv("OLLAMA_ENDPOINT", "http://localhost:11434/api/chat")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+
+    @property
+    def groq_api_key(self) -> str:
+        return (self._explicit_groq_key or os.getenv("GROQ_API_KEY", "")).strip()
+
+    @groq_api_key.setter
+    def groq_api_key(self, value: str) -> None:
+        self._explicit_groq_key = (value or "").strip()
 
     def get_provider_status(self) -> Dict[str, Any]:
         """Detects live online/offline provider availability."""
@@ -347,6 +386,7 @@ class OmniCopilotEngine:
         )
 
         # 5. Execute via Providers
+        provider_errors: List[str] = []
         # Attempt 1: Groq Cloud
         if self.groq_api_key and len(self.groq_api_key) > 10:
             try:
@@ -364,7 +404,10 @@ class OmniCopilotEngine:
                         }
                     }
             except Exception as e:
+                provider_errors.append(f"Groq unavailable: {str(e)[:120]}")
                 print(f"[Copilot Engine Groq Error]: {e}")
+        else:
+            provider_errors.append("Groq API key not configured")
 
         # Attempt 2: Local Ollama
         try:
@@ -378,8 +421,8 @@ class OmniCopilotEngine:
                     "tools_used": tool_used,
                     "context_snapshot": {"page": page_name, "has_live_result": dissected_report["has_result"]}
                 }
-        except Exception:
-            pass
+        except Exception as e:
+            provider_errors.append(f"Ollama unavailable: {str(e)[:80]}")
 
         # Attempt 3: Local Grounded Knowledge Engine (100% Offline FOSS)
         offline_resp = self._generate_grounded_offline_reply(
@@ -395,6 +438,7 @@ class OmniCopilotEngine:
             "reply": offline_resp,
             "mode": "OMNI-Local-Brain",
             "provider": "OMNI-Local-Brain",
+            "provider_error": "; ".join(provider_errors) if provider_errors else None,
             "intent": intent,
             "tools_used": tool_used,
             "context_snapshot": {"page": page_name, "has_live_result": dissected_report["has_result"]}
@@ -444,47 +488,64 @@ class OmniCopilotEngine:
         prompt_parts.extend([
             "--- INSTRUCTIONS ---",
             "1. Give direct, technical, and actionable responses. Never use filler like 'As an AI assistant...'.",
-            "2. When asked about a result or error, ALWAYS analyze the specific data provided above. Never invent facts.",
-            "3. If debugging, follow: Problem -> Likely Cause -> Relevant File -> Recommended Fix.",
-            f"4. If answering about project architecture, reference OMNI-GUARD's actual stack (FastAPI, React 19, {get_database_engine_name()}, Groq/Ollama).",
-            "5. STRICT SECURITY BOUNDARY: Never request the user's password. Never expose credentials, secrets, or internal network endpoints. Never attempt to execute unrestricted firewall or proxy shell commands, or bypass administrator policies. State-changing actions strictly require user password reauthentication through the verified backend API."
+            "2. When asked about a result or error, ALWAYS analyze the specific data provided above. Never invent facts or pretend to have verified something not present in the scan context.",
+            "3. Explicitly distinguish between: Confirmed Findings (directly observed in headers/URLs/attachments), Indicators (heuristic/behavioral signals), Assumptions/Limitations (e.g., no live DNS DKIM key lookup or URL detonation performed), and Unavailable Information.",
+            "4. If debugging, follow: Problem -> Likely Cause -> Relevant File -> Recommended Fix.",
+            f"5. If answering about project architecture, reference OMNI-GUARD's actual stack (FastAPI, React 19, {get_database_engine_name()}, Groq/Ollama).",
+            "6. STRICT SECURITY BOUNDARY: Never request the user's password. Never expose credentials, secrets, or internal network endpoints. Never attempt to execute unrestricted firewall or proxy shell commands, or bypass administrator policies. State-changing actions strictly require user password reauthentication through the verified backend API."
         ])
 
 
         return "\n".join(prompt_parts)
 
-    def _call_groq(self, system_prompt: str, user_message: str, history: List[Dict[str, str]]) -> Optional[str]:
+    def _build_chat_messages(self, system_prompt: str, user_message: str, history: List[Dict[str, str]], limit: int = 10) -> List[Dict[str, str]]:
         messages = [{"role": "system", "content": system_prompt}]
-        for h in history[-8:]:
+        clean_history = [h for h in (history or []) if (h.get("text") or "").strip()]
+        # Avoid duplicating the current user_message if the client already appended it
+        if clean_history and clean_history[-1].get("sender") == "user" and clean_history[-1].get("text", "").strip() == user_message.strip():
+            clean_history = clean_history[:-1]
+        for h in clean_history[-limit:]:
             role = "user" if h.get("sender") == "user" else "assistant"
-            messages.append({"role": role, "content": h.get("text", "")})
+            text = (h.get("text") or "").strip()[:2000]
+            if messages[-1]["role"] == role and messages[-1]["content"] == text:
+                continue
+            messages.append({"role": role, "content": text})
         messages.append({"role": "user", "content": user_message})
+        return messages
 
-        res = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.groq_api_key}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": self.groq_model,
-                "messages": messages,
-                "temperature": 0.3,
-                "max_tokens": 750
-            },
-            timeout=8
-        )
-        if res.status_code == 200:
-            data = res.json()
-            return data["choices"][0]["message"]["content"].strip()
-        return None
+    def _call_groq(self, system_prompt: str, user_message: str, history: List[Dict[str, str]]) -> Optional[str]:
+        messages = self._build_chat_messages(system_prompt, user_message, history, limit=10)
+        models_to_try = [self.groq_model]
+        if self.groq_model != "llama-3.1-8b-instant":
+            models_to_try.append("llama-3.1-8b-instant")
+
+        last_err = None
+        for model_name in models_to_try:
+            for attempt in range(2):
+                res = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.groq_api_key}",
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "model": model_name,
+                        "messages": messages,
+                        "temperature": 0.3,
+                        "max_tokens": 900
+                    },
+                    timeout=18
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    return data["choices"][0]["message"]["content"].strip()
+                last_err = f"HTTP {res.status_code}: {res.text[:160]}"
+                if res.status_code in (400, 404):
+                    break  # Try fallback model
+        raise RuntimeError(last_err or "Groq request failed")
 
     def _call_ollama(self, system_prompt: str, user_message: str, history: List[Dict[str, str]]) -> Optional[str]:
-        messages = [{"role": "system", "content": system_prompt}]
-        for h in history[-4:]:
-            role = "user" if h.get("sender") == "user" else "assistant"
-            messages.append({"role": role, "content": h.get("text", "")})
-        messages.append({"role": "user", "content": user_message})
+        messages = self._build_chat_messages(system_prompt, user_message, history, limit=6)
 
         res = requests.post(
             self.ollama_endpoint,
@@ -493,7 +554,7 @@ class OmniCopilotEngine:
                 "messages": messages,
                 "stream": False
             },
-            timeout=5
+            timeout=8
         )
         if res.status_code == 200:
             return res.json()["message"]["content"].strip()
@@ -517,24 +578,41 @@ class OmniCopilotEngine:
             verdict = dissected_report.get("verdict", "Evaluated")
             findings = dissected_report.get("findings", [])
             evidence = dissected_report.get("evidence", [])
+            raw_res = dissected_report.get("raw") if isinstance(dissected_report.get("raw"), dict) else {}
 
             lines = [
                 f"**Forensic Analysis for {page_name} Target**",
                 f"• **Assigned Risk Index**: `{score}/100` ({verdict})",
             ]
             if findings:
-                lines.append(f"• **Key Detection Findings**: {'; '.join(findings[:3])}")
-            if evidence:
-                lines.append(f"• **Observed Evidence**: {'; '.join(evidence[:3])}")
-
-            lines.append("\n**Recommended Protective Countermeasures**:")
-            if score != "N/A" and int(score) >= 70:
-                lines.append("1. Treat as a high-probability security incident. Do not interact with or execute the artifact.")
-                lines.append("2. Enforce immediate isolation via quarantine or DNS blocklist.")
-                lines.append("3. Archive cryptographic hashes to the evidence vault for compliance reporting.")
+                lines.append("• **Confirmed Findings & Indicators**:")
+                for f_item in findings[:5]:
+                    lines.append(f"  - {f_item}")
             else:
-                lines.append("1. Telemetry indicates standard operational metrics within safe thresholds.")
-                lines.append("2. Continue standard organizational security monitoring.")
+                lines.append("• **Confirmed Findings**: No high-risk anomalies detected in the supplied artifacts.")
+            if evidence:
+                lines.append("• **Observed Technical Evidence**:")
+                for ev_item in evidence[:5]:
+                    lines.append(f"  - {ev_item}")
+
+            if "compare" in q_lower and raw_res.get("previous_scans_summary"):
+                lines.append("• **Comparison with Previous Scans**:")
+                for ps in raw_res["previous_scans_summary"][:3]:
+                    lines.append(f"  - `{ps.get('scan_uid')}` ({ps.get('sender_domain') or 'unknown'}): {ps.get('risk_score')}/100 ({ps.get('risk_classification')})")
+
+            lines.append("• **Verification Scope & Limitations**: Assessment is based strictly on supplied headers, MIME structure, static URLs, and attachment metadata. Live DNS DKIM key lookups and external URL detonation were not executed.")
+            lines.append("\n**Recommended Protective Countermeasures**:")
+            try:
+                numeric_score = int(score)
+            except (TypeError, ValueError):
+                numeric_score = 0
+            if numeric_score >= 55:
+                lines.append("1. Do not click links or open attachments in this message; quarantine or block the sender.")
+                lines.append("2. Verify any financial or credential request via an independent out-of-band channel.")
+                lines.append("3. Export the forensic PDF report and alert SOC if other users received this message.")
+            else:
+                lines.append("1. Risk remains within low/moderate thresholds based on available evidence.")
+                lines.append("2. Confirm sender identity if any sensitive action is requested.")
 
             return "\n".join(lines)
 
@@ -610,9 +688,35 @@ class OmniCopilotEngine:
                 "• **Governance**: Password reauthentication required for all state transitions; actions recorded to immutable audit ledger."
             )
 
+        # Handle general cybersecurity & follow-up topics when offline
+        if any(k in q_lower for k in ["phish", "scam", "link", "url", "domain", "lookalike", "spoof"]):
+            return (
+                "**Phishing & URL Threat Guidance**:\n\n"
+                "• **What to check**: Inspect domain spelling for homoglyphs/punycode (`xn--`), unexpected redirects (especially HTTPS→HTTP downgrades), and unverified login forms.\n"
+                "• **OMNI-GUARD action**: Submit the URL in **Web Protection** (`/web-protection`) to evaluate TLS, DNS, redirects, and risk score (`0–100`)."
+            )
+        if any(k in q_lower for k in ["malware", "virus", "trojan", "ransomware", "eicar", "executable", "hash", "entropy"]):
+            return (
+                "**Malware & Static File Analysis Guidance**:\n\n"
+                "• **Indicators**: High Shannon entropy (`> 7.3/8.0`) can indicate packed binaries; magic-byte vs extension mismatches indicate masquerading; suspicious Win32 APIs (`VirtualAllocEx`, `WriteProcessMemory`) indicate injection.\n"
+                "• **OMNI-GUARD action**: Upload suspicious files in **File Protection** (`/file-protection`) for safe static analysis without executing them."
+            )
+        if any(k in q_lower for k in ["threat", "incident", "alert", "agent", "endpoint", "folder"]):
+            return (
+                "**Threat Center & Windows Endpoint Monitoring**:\n\n"
+                "• **Threat Center** (`/threats`) aggregates Web, File, Voice, and Endpoint detections, incidents, and notifications.\n"
+                "• **Endpoint Agent**: Enroll and monitor Windows folders (`Downloads`, `Desktop`, `Documents`) from the **Windows Endpoint Agent** panel in Threat Center."
+            )
+        if len(msg_clean.split()) <= 2:
+            return (
+                f"Could you clarify what you would like help with on **{page_name}**? "
+                "For example, you can ask me to explain a scan score, investigate a suspicious URL or file, or walk through a security setting."
+            )
+
         return (
-            f"OMNI Copilot synchronized on {page_name}. All defensive sensors are active. "
-            "Ask me to analyze your current scan results, explain security findings, or debug system issues."
+            f"**OMNI Copilot ({page_name})** — External LLM providers are currently unreachable, so I am running in local knowledge mode.\n\n"
+            f"• You asked: *\"{msg_clean[:120]}\"*\n"
+            "• I can analyze live scan results on the current page, explain security scores, or guide you through **Web Protection**, **File Protection**, **Threat Center**, **Voice Protection**, and **Settings**."
         )
 
 

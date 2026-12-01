@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>OMNI-GUARD Shield</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup-root">
+    <header class="popup-header">
+      <div>
+        <h1>OMNI-GUARD</h1>
+        <small>Browser Security Shield (MV3)</small>
+      </div>
+      <span id="connBadge" class="badge badge-off">Unpaired</span>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <span>Browser Monitoring</span>
+        <button id="toggleBtn" class="btn-small">Enabled</button>
+      </div>
+      <div class="row">
+        <span>Last Scan</span>
+        <strong id="lastScan">Never</strong>
+      </div>
+    </section>
+
+    <section class="card" id="pairSection">
+      <label for="tokenInput">Extension Pairing Token (from Threat Center)</label>
+      <input id="tokenInput" type="password" placeholder="Paste pairing token..." />
+      <input id="backendInput" type="text" value="http://127.0.0.1:8000" />
+      <button id="pairBtn" class="btn-primary">Save &amp; Pair Extension</button>
+    </section>
+
+    <section class="card">
+      <div class="section-title">Recent Browser Checks</div>
+      <ul id="recentList" class="recent-list"></ul>
+    </section>
+
+    <a id="openDash" href="http://localhost:5173/threats" target="_blank" class="dash-link">
+      Open OMNI-GUARD Threat Center
+    </a>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

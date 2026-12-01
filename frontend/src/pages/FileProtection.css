@@ -1,6 +1,6 @@
 .file-page {
   min-height: 100vh;
-  background-color: #0d0f14;
+  background-color: var(--bg-surface-deep);
   color: #e5e7eb;
   padding: 30px 40px;
   box-sizing: border-box;
@@ -54,7 +54,7 @@
 
 /* Upload Dropzone */
 .file-upload-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 24px;
@@ -72,7 +72,7 @@
   text-align: center;
   cursor: pointer;
   transition: all 0.2s;
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
 }
 
 .upload-dropzone:hover {
@@ -147,7 +147,7 @@
 
 .file-telemetry-card,
 .file-ai-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 22px;
@@ -216,7 +216,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   padding: 8px 12px;
   border-radius: 6px;
@@ -235,7 +235,7 @@
 }
 
 .metric-item {
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.05);
   padding: 12px;
   border-radius: 8px;
@@ -274,7 +274,7 @@
 }
 
 .import-tag {
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: #f87171;
   padding: 6px 10px;

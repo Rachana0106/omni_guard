@@ -1,6 +1,6 @@
 .web-page {
   min-height: 100vh;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   color: #e2e8f0;
   padding: 32px 40px;
   font-family:
@@ -31,7 +31,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #94a3b8;
   padding: 8px 14px;
@@ -43,7 +43,7 @@
 }
 
 .web-header .back-btn:hover {
-  background: #1c2230;
+  background: var(--bg-hover-surface);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.2);
 }
@@ -79,7 +79,7 @@
 
 /* SCANNER CARD & INPUT FORM */
 .scanner-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 20px 24px;
@@ -97,7 +97,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   padding: 11px 16px;
@@ -169,7 +169,7 @@
 
 .web-telemetry-card,
 .web-ai-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 24px;
@@ -242,7 +242,7 @@
   font-family: monospace;
   font-size: 12px;
   word-break: break-all;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.06);
@@ -264,7 +264,7 @@
 }
 
 .pillar-item {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   padding: 12px 14px;
@@ -305,7 +305,7 @@
 }
 
 .ioc-tag {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(239, 68, 68, 0.25);
   color: #f87171;
   padding: 8px 12px;
@@ -335,7 +335,7 @@
 }
 
 .threat-mitigation-box {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-left: 3px solid #d62d2d;
   border-radius: 6px;
@@ -380,7 +380,7 @@
 }
 
 .btn-export-telemetry {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   padding: 10px 18px;
@@ -394,7 +394,7 @@
 }
 
 .btn-export-telemetry:hover {
-  background: #283548;
+  background: var(--bg-slate-btn-hover);
 }
 
 /* UTILITY CLASSES */
@@ -520,7 +520,7 @@
 }
 
 .quick-chip {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #94a3b8;
   font-size: 11px;
@@ -535,7 +535,7 @@
 }
 
 .quick-chip:hover {
-  background: #1c2230;
+  background: var(--bg-hover-surface);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.25);
 }
@@ -574,7 +574,7 @@
 }
 
 .finding-card {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 6px;
   padding: 10px 12px;
@@ -628,7 +628,7 @@
 }
 
 .btn-ask-copilot {
-  background: linear-gradient(135deg, #1e293b, #0f172a);
+  background: linear-gradient(135deg, var(--bg-slate-btn), #0f172a);
   border: 1px solid rgba(239, 68, 68, 0.4);
   color: #fca5a5;
   padding: 10px 18px;

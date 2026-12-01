@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
+import { API_BASE } from "../services/api";
 import {
   ArrowLeft,
   Send,
@@ -36,7 +37,7 @@ export default function Feedback() {
     setStatus({ type: "", text: "" });
 
     try {
-      const res = await fetch("http://localhost:8000/api/feedback", {
+      const res = await fetch(`${API_BASE}/api/feedback`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -177,9 +178,9 @@ export default function Feedback() {
                   onChange={(e) => setCategory(e.target.value)}
                   style={{
                     width: "100%",
-                    background: "#0d0f14",
-                    border: "1px solid rgba(255, 255, 255, 0.08)",
-                    color: "#cbd5e1",
+                    background: "var(--bg-main)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-primary)",
                     padding: "10px 12px",
                     borderRadius: "6px",
                     fontSize: "13px",
@@ -238,9 +239,9 @@ export default function Feedback() {
                 placeholder="Explain what happened, propose a defense capability, or leave system feedback..."
                 style={{
                   width: "100%",
-                  background: "#0d0f14",
-                  border: "1px solid rgba(255, 255, 255, 0.08)",
-                  color: "#cbd5e1",
+                  background: "var(--bg-main)",
+                  border: "1px solid var(--border)",
+                  color: "var(--text-primary)",
                   padding: "12px",
                   borderRadius: "6px",
                   fontSize: "13px",

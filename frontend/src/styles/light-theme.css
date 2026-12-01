@@ -1,0 +1,956 @@
+/* ============================================================================
+   OMNI-GUARD LIGHT THEME SYSTEM
+   Activated exclusively when <html data-theme="light"> is set.
+   Preserves the existing Dark Theme untouched.
+   ============================================================================ */
+
+[data-theme="light"] body {
+  background: #F5F7FB;
+  color: #1F2937;
+}
+
+/* Typography Hierarchy & Contrast (WCAG AA) */
+[data-theme="light"] h1 {
+  color: #0F172A;
+}
+
+[data-theme="light"] h2 {
+  color: #111827;
+}
+
+[data-theme="light"] h3,
+[data-theme="light"] h4 {
+  color: #1E293B;
+}
+
+[data-theme="light"] label,
+[data-theme="light"] th {
+  color: #334155;
+}
+
+[data-theme="light"] small,
+[data-theme="light"] .subtitle,
+[data-theme="light"] .card-subtitle {
+  color: #475569;
+}
+
+[data-theme="light"] input::placeholder,
+[data-theme="light"] textarea::placeholder {
+  color: #64748B;
+  opacity: 1;
+}
+
+[data-theme="light"] input:disabled,
+[data-theme="light"] button:disabled,
+[data-theme="light"] select:disabled {
+  color: #94A3B8;
+}
+
+[data-theme="light"] a {
+  color: #1D4ED8;
+}
+
+/* Scrollbars */
+[data-theme="light"] ::-webkit-scrollbar-track {
+  background: #F0F3F8;
+}
+
+[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+}
+
+/* ============================================================================
+   1. GLOBAL SHELL, SIDEBAR & DASHBOARD TOPBAR
+   ============================================================================ */
+[data-theme="light"] .app-shell,
+[data-theme="light"] .dashboard-page {
+  background: #F5F7FB;
+  color: #172033;
+}
+
+[data-theme="light"] .sidebar {
+  background: #FFFFFF;
+  border-right: 1px solid #E2E8F0;
+  box-shadow: 2px 0 12px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="light"] .sidebar-logo {
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .nav-item {
+  color: #475569;
+}
+
+[data-theme="light"] .nav-item:hover {
+  background: #EFF6FF;
+  color: #2563EB;
+}
+
+[data-theme="light"] .nav-item.active {
+  background: #EFF6FF;
+  color: #2563EB;
+  border-color: rgba(37, 99, 235, 0.25);
+  font-weight: 600;
+}
+
+[data-theme="light"] .logout-button {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .logout-button:hover {
+  background: #FEF2F2;
+  border-color: #FECACA;
+  color: #DC2626;
+}
+
+[data-theme="light"] .mobile-nav-trigger {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .topbar {
+  background: #FFFFFF;
+  border-bottom: 1px solid #E2E8F0;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="light"] .topbar h1,
+[data-theme="light"] .topbar-left h1,
+[data-theme="light"] .menu-button {
+  color: #172033;
+}
+
+[data-theme="light"] .notification-button,
+[data-theme="light"] .theme-toggle-button {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .notification-button:hover,
+[data-theme="light"] .theme-toggle-button:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  color: #2563EB;
+}
+
+/* Dashboard Cards, Charts & Modules */
+[data-theme="light"] .stat-card,
+[data-theme="light"] .dashboard-card,
+[data-theme="light"] .module-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  color: #172033;
+}
+
+[data-theme="light"] .stat-card h2,
+[data-theme="light"] .stat-card h3,
+[data-theme="light"] .dashboard-card h2,
+[data-theme="light"] .dashboard-card h3,
+[data-theme="light"] .module-card h3,
+[data-theme="light"] .module-card h4 {
+  color: #172033;
+}
+
+[data-theme="light"] .stat-card p,
+[data-theme="light"] .stat-card span,
+[data-theme="light"] .dashboard-card p,
+[data-theme="light"] .module-card p {
+  color: #64748B;
+}
+
+[data-theme="light"] .card-heading span,
+[data-theme="light"] .card-heading button {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .chart-line {
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .alert-row {
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .module-status-list {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+}
+
+/* ============================================================================
+   2. AUTHENTICATION PAGES (Login, Register, Forgot Password, AuthTransition)
+   ============================================================================ */
+[data-theme="light"] .auth-page,
+[data-theme="light"] .auth-transition-page,
+[data-theme="light"] .forgot-page {
+  background: #F5F7FB;
+  color: #172033;
+}
+
+[data-theme="light"] .cyber-grid,
+[data-theme="light"] .cyber-grid-overlay {
+  opacity: 0.45;
+  background-image:
+    linear-gradient(rgba(37, 99, 235, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(37, 99, 235, 0.05) 1px, transparent 1px);
+}
+
+[data-theme="light"] .auth-card,
+[data-theme="light"] .forgot-card,
+[data-theme="light"] .modal-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+  color: #172033;
+}
+
+[data-theme="light"] .auth-card h1,
+[data-theme="light"] .auth-card h2,
+[data-theme="light"] .auth-card h3,
+[data-theme="light"] .forgot-card h1,
+[data-theme="light"] .forgot-card h2,
+[data-theme="light"] .forgot-card h3,
+[data-theme="light"] .modal-header h3,
+[data-theme="light"] .brand-panel h1,
+[data-theme="light"] .brand-panel h2,
+[data-theme="light"] .verification-title,
+[data-theme="light"] .verification-email-highlight {
+  color: #172033;
+}
+
+[data-theme="light"] .auth-card p,
+[data-theme="light"] .forgot-card p,
+[data-theme="light"] .brand-panel p,
+[data-theme="light"] .input-label {
+  color: #64748B;
+}
+
+[data-theme="light"] .input-box,
+[data-theme="light"] .verification-otp-input {
+  background: #FFFFFF;
+  border: 1px solid #CBD5E1;
+  color: #172033;
+}
+
+[data-theme="light"] .input-box input,
+[data-theme="light"] .input-box select {
+  color: #172033;
+}
+
+[data-theme="light"] .input-box input::placeholder {
+  color: #94A3B8;
+}
+
+[data-theme="light"] .demo-account-button,
+[data-theme="light"] .google-btn-centered {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .demo-account-button:hover,
+[data-theme="light"] .google-btn-centered:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+}
+
+[data-theme="light"] .modern-strength-box,
+[data-theme="light"] .security-notice-box,
+[data-theme="light"] .success-node-summary {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .modern-meter-track,
+[data-theme="light"] .progress-track {
+  background: #E2E8F0;
+}
+
+[data-theme="light"] .verification-dev-code {
+  background: #F0F3F8;
+  color: #172033;
+  border: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .resend-btn:hover:not(:disabled),
+[data-theme="light"] .back-to-auth-btn:hover,
+[data-theme="light"] .modal-close:hover {
+  color: #2563EB;
+}
+
+/* ============================================================================
+   3. PAGE CONTAINERS & SHARED CARDS / HEADERS / BACK BUTTONS
+   ============================================================================ */
+[data-theme="light"] .threat-page,
+[data-theme="light"] .web-page,
+[data-theme="light"] .file-page,
+[data-theme="light"] .voice-page,
+[data-theme="light"] .endpoint-page,
+[data-theme="light"] .history-page,
+[data-theme="light"] .reports-page,
+[data-theme="light"] .profile-page,
+[data-theme="light"] .settings-page,
+[data-theme="light"] .admin-panel-page {
+  background: #F5F7FB;
+  color: #172033;
+}
+
+[data-theme="light"] .threat-page h2,
+[data-theme="light"] .web-page h2,
+[data-theme="light"] .file-page h2,
+[data-theme="light"] .voice-page h2,
+[data-theme="light"] .endpoint-page h2,
+[data-theme="light"] .history-page h2,
+[data-theme="light"] .reports-page h2,
+[data-theme="light"] .profile-page h2,
+[data-theme="light"] .settings-page h2,
+[data-theme="light"] .settings-header h2,
+[data-theme="light"] .history-header h2,
+[data-theme="light"] .reports-header h2,
+[data-theme="light"] .web-header h2,
+[data-theme="light"] .file-header h2,
+[data-theme="light"] .voice-header h2,
+[data-theme="light"] .endpoint-header h2 {
+  color: #172033;
+}
+
+[data-theme="light"] .back-btn,
+[data-theme="light"] .refresh-btn,
+[data-theme="light"] .btn-export-telemetry,
+[data-theme="light"] .btn-export-json,
+[data-theme="light"] .btn-reset-form,
+[data-theme="light"] .btn-table-action,
+[data-theme="light"] .btn-refresh-history,
+[data-theme="light"] .btn-add-blacklist,
+[data-theme="light"] .btn-view-dossier,
+[data-theme="light"] .btn-select-file,
+[data-theme="light"] .btn-return-dash,
+[data-theme="light"] .export-dossier-btn {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .back-btn:hover,
+[data-theme="light"] .refresh-btn:hover,
+[data-theme="light"] .btn-export-telemetry:hover,
+[data-theme="light"] .btn-reset-form:hover,
+[data-theme="light"] .btn-table-action:hover,
+[data-theme="light"] .btn-refresh-history:hover,
+[data-theme="light"] .btn-view-dossier:hover,
+[data-theme="light"] .btn-select-file:hover,
+[data-theme="light"] .btn-return-dash:hover,
+[data-theme="light"] .export-dossier-btn:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  color: #2563EB;
+}
+
+/* ============================================================================
+   4. THREAT CENTER
+   ============================================================================ */
+[data-theme="light"] .threat-stat-card,
+[data-theme="light"] .threat-item-card,
+[data-theme="light"] .detail-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="light"] .threat-item-card:hover {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+}
+
+[data-theme="light"] .threat-item-card.active {
+  background: #EFF6FF;
+  border-color: #2563EB;
+}
+
+[data-theme="light"] .filter-pill,
+[data-theme="light"] .threat-search,
+[data-theme="light"] .target-snippet,
+[data-theme="light"] .target-code-box,
+[data-theme="light"] .ioc-pill {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .threat-search input {
+  color: #172033;
+}
+
+/* ============================================================================
+   5. WEB PROTECTION & FILE PROTECTION
+   ============================================================================ */
+[data-theme="light"] .scanner-card,
+[data-theme="light"] .web-telemetry-card,
+[data-theme="light"] .web-ai-card,
+[data-theme="light"] .file-upload-card,
+[data-theme="light"] .file-telemetry-card,
+[data-theme="light"] .file-ai-card,
+[data-theme="light"] .finding-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  color: #172033;
+}
+
+[data-theme="light"] .url-input-wrapper,
+[data-theme="light"] .upload-dropzone,
+[data-theme="light"] .scanned-url-text,
+[data-theme="light"] .pillar-item,
+[data-theme="light"] .ioc-tag,
+[data-theme="light"] .threat-mitigation-box,
+[data-theme="light"] .quick-chip,
+[data-theme="light"] .hash-box,
+[data-theme="light"] .metric-item,
+[data-theme="light"] .import-tag,
+[data-theme="light"] .ai-validation-advisory {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .url-input-wrapper input {
+  color: #172033;
+}
+
+[data-theme="light"] .quick-chip:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  color: #2563EB;
+}
+
+[data-theme="light"] .file-name-heading,
+[data-theme="light"] .ai-header h3,
+[data-theme="light"] .metric-item strong,
+[data-theme="light"] .threat-mitigation-box h4,
+[data-theme="light"] .ai-explanation-box {
+  color: #172033;
+}
+
+[data-theme="light"] .threat-mitigation-box ul {
+  color: #475569;
+}
+
+/* ============================================================================
+   6. HISTORY, REPORTS, ENDPOINT MONITOR
+   ============================================================================ */
+[data-theme="light"] .history-controls-card,
+[data-theme="light"] .history-table-card,
+[data-theme="light"] .report-stat-card,
+[data-theme="light"] .report-item-card,
+[data-theme="light"] .dossier-card,
+[data-theme="light"] .endpoint-stat-card,
+[data-theme="light"] .endpoint-card {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  color: #172033;
+}
+
+[data-theme="light"] .report-item-card.active {
+  background: #EFF6FF;
+  border-color: #2563EB;
+}
+
+[data-theme="light"] .pill-btn,
+[data-theme="light"] .time-chip,
+[data-theme="light"] .search-input-wrapper,
+[data-theme="light"] .report-type-badge,
+[data-theme="light"] .dossier-strip,
+[data-theme="light"] .chain-of-custody-box,
+[data-theme="light"] .individual-meta-item,
+[data-theme="light"] .findings-box,
+[data-theme="light"] .transcript-excerpt-box,
+[data-theme="light"] .reports-tab-btn,
+[data-theme="light"] .page-size-selector select {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .search-input-wrapper input {
+  color: #172033;
+}
+
+[data-theme="light"] .history-table th,
+[data-theme="light"] .individual-checks-table th,
+[data-theme="light"] .scan-reports-table th,
+[data-theme="light"] .voice-dossier-table th,
+[data-theme="light"] .iam-table th {
+  background: #F0F3F8;
+  color: #475569;
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .history-table td,
+[data-theme="light"] .individual-checks-table td,
+[data-theme="light"] .scan-reports-table td,
+[data-theme="light"] .voice-dossier-table td,
+[data-theme="light"] .iam-table td {
+  border-bottom: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .target-text,
+[data-theme="light"] .vector-cell,
+[data-theme="light"] .report-stat-card h3,
+[data-theme="light"] .report-item-card h4,
+[data-theme="light"] .dossier-header h3,
+[data-theme="light"] .dossier-strip strong,
+[data-theme="light"] .chain-row strong,
+[data-theme="light"] .individual-meta-item strong {
+  color: #172033;
+}
+
+[data-theme="light"] .highlights-list,
+[data-theme="light"] .findings-box ul,
+[data-theme="light"] .chain-row p,
+[data-theme="light"] .chain-row code,
+[data-theme="light"] .time-cell,
+[data-theme="light"] .hash-cell code {
+  color: #475569;
+}
+
+/* ============================================================================
+   7. SETTINGS & PROFILE
+   ============================================================================ */
+[data-theme="light"] .settings-card,
+[data-theme="light"] .profile-hero-card,
+[data-theme="light"] .profile-card,
+[data-theme="light"] .twofa-status-card,
+[data-theme="light"] .api-key-box {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  color: #172033;
+}
+
+[data-theme="light"] .card-header {
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .card-header h3,
+[data-theme="light"] .card-header h4,
+[data-theme="light"] .option-row strong,
+[data-theme="light"] .toggle-row strong,
+[data-theme="light"] .form-action-box h4 {
+  color: #172033;
+}
+
+[data-theme="light"] .card-header p,
+[data-theme="light"] .option-row p,
+[data-theme="light"] .toggle-row p,
+[data-theme="light"] .form-action-box p {
+  color: #64748B;
+}
+
+[data-theme="light"] .tab-btn {
+  color: #64748B;
+}
+
+[data-theme="light"] .tab-btn:hover {
+  background: #EFF6FF;
+  color: #2563EB;
+}
+
+[data-theme="light"] .tab-btn.active {
+  background: #EFF6FF;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  color: #2563EB;
+}
+
+[data-theme="light"] .settings-select,
+[data-theme="light"] .form-action-box input,
+[data-theme="light"] .form-group input,
+[data-theme="light"] .form-group textarea,
+[data-theme="light"] .form-group select,
+[data-theme="light"] .token-display-row,
+[data-theme="light"] .api-usage-snippet,
+[data-theme="light"] .oauth-notice-box {
+  background: #FFFFFF;
+  border: 1px solid #CBD5E1;
+  color: #172033;
+}
+
+[data-theme="light"] .input-disabled {
+  background: #F0F3F8 !important;
+  color: #64748B !important;
+}
+
+/* Profile Page Nested Cards, Pills, Modals & Typography */
+[data-theme="light"] .hero-title-row h2,
+[data-theme="light"] .card-title h3,
+[data-theme="light"] .twofa-info strong,
+[data-theme="light"] .session-name-row strong,
+[data-theme="light"] .timeline-content strong,
+[data-theme="light"] .danger-item strong,
+[data-theme="light"] .posture-pill strong,
+[data-theme="light"] .preset-name {
+  color: #111827;
+}
+
+[data-theme="light"] .hero-meta-row,
+[data-theme="light"] .card-subtitle,
+[data-theme="light"] .form-group label,
+[data-theme="light"] .oauth-notice-box p,
+[data-theme="light"] .twofa-info p,
+[data-theme="light"] .api-key-box label,
+[data-theme="light"] .api-usage-snippet h4,
+[data-theme="light"] .session-details small,
+[data-theme="light"] .timeline-content p,
+[data-theme="light"] .timeline-content small,
+[data-theme="light"] .danger-item p,
+[data-theme="light"] .presets-section label,
+[data-theme="light"] .upload-box-section small,
+[data-theme="light"] .backup-key-box small,
+[data-theme="light"] .check-item {
+  color: #475569;
+}
+
+[data-theme="light"] .meta-separator {
+  color: #CBD5E1;
+}
+
+[data-theme="light"] .posture-pill,
+[data-theme="light"] .session-row,
+[data-theme="light"] .danger-item,
+[data-theme="light"] .preset-avatar-card,
+[data-theme="light"] .backup-key-box code {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #1F2937;
+}
+
+[data-theme="light"] .api-usage-snippet pre {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #1F2937;
+}
+
+[data-theme="light"] .btn-toggle-2fa,
+[data-theme="light"] .token-action-btn,
+[data-theme="light"] .btn-secondary-action,
+[data-theme="light"] .revoke-btn {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #1F2937;
+}
+
+[data-theme="light"] .btn-toggle-2fa:hover,
+[data-theme="light"] .token-action-btn:hover,
+[data-theme="light"] .btn-secondary-action:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  color: #1D4ED8;
+}
+
+[data-theme="light"] .revoke-btn {
+  color: #DC2626;
+}
+
+[data-theme="light"] .twofa-badge,
+[data-theme="light"] .current-badge,
+[data-theme="light"] .btn-toggle-2fa.active {
+  color: #047857;
+}
+
+[data-theme="light"] .avatar-modal-content,
+[data-theme="light"] .twofa-modal-content {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #1F2937;
+}
+
+[data-theme="light"] .avatar-modal-content .modal-header,
+[data-theme="light"] .twofa-modal-content .modal-header {
+  background: #F0F3F8;
+  border-bottom: 1px solid #E2E8F0;
+}
+
+[data-theme="light"] .avatar-modal-content .modal-header h3,
+[data-theme="light"] .twofa-modal-content .modal-header h3 {
+  color: #0F172A;
+}
+
+[data-theme="light"] .close-modal-btn,
+[data-theme="light"] .toggle-pwd-btn,
+[data-theme="light"] .session-dev-icon {
+  color: #475569;
+}
+
+[data-theme="light"] .close-modal-btn:hover,
+[data-theme="light"] .toggle-pwd-btn:hover {
+  color: #111827;
+}
+
+[data-theme="light"] .strength-bar-track {
+  background: #E2E8F0;
+}
+
+[data-theme="light"] .theme-option-card {
+  background: #F0F3F8;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .theme-option-card:hover {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+}
+
+[data-theme="light"] .theme-option-card.selected {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.3);
+}
+
+[data-theme="light"] .theme-option-icon {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #2563EB;
+}
+
+[data-theme="light"] .theme-option-desc {
+  color: #64748B;
+}
+
+/* ============================================================================
+   8. VOICE PROTECTION & MODALS
+   ============================================================================ */
+[data-theme="light"] .voice-tabs-nav,
+[data-theme="light"] .upload-metadata-card,
+[data-theme="light"] .scan-results-card,
+[data-theme="light"] .mic-studio-card,
+[data-theme="light"] .history-toolbar-card,
+[data-theme="light"] .history-table-container,
+[data-theme="light"] .intel-card,
+[data-theme="light"] .android-matrix-card,
+[data-theme="light"] .dossier-modal,
+[data-theme="light"] .spam-report-modal,
+[data-theme="light"] .ai-copilot-drawer {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .dropzone-box,
+[data-theme="light"] .live-textarea-box,
+[data-theme="light"] .transcript-preview-box,
+[data-theme="light"] .indicator-item,
+[data-theme="light"] .waveform-container,
+[data-theme="light"] .waveform-canvas,
+[data-theme="light"] .search-box,
+[data-theme="light"] .filter-group select,
+[data-theme="light"] .lookup-input-box input,
+[data-theme="light"] .caller-profile-data,
+[data-theme="light"] .matrix-feature-card,
+[data-theme="light"] .modal-header,
+[data-theme="light"] .modal-footer,
+[data-theme="light"] .dossier-summary-banner,
+[data-theme="light"] .modal-audio-box,
+[data-theme="light"] .modal-transcript-box,
+[data-theme="light"] .modal-segments-box,
+[data-theme="light"] .modal-indicators-box,
+[data-theme="light"] .modal-recommendations-box,
+[data-theme="light"] .modal-ind-item {
+  background: #F0F3F8;
+  border-color: #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .live-textarea-box textarea,
+[data-theme="light"] .search-box input,
+[data-theme="light"] .modal-header h3,
+[data-theme="light"] .profile-row strong,
+[data-theme="light"] .feat-header strong {
+  color: #172033;
+}
+
+[data-theme="light"] .seg-text,
+[data-theme="light"] .modal-recommendations-box ul,
+[data-theme="light"] .profile-row span,
+[data-theme="light"] .matrix-feature-card p {
+  color: #475569;
+}
+
+/* ============================================================================
+   9. ADMIN PANEL
+   ============================================================================ */
+[data-theme="light"] .admin-exec-topbar,
+[data-theme="light"] .admin-tabs-nav,
+[data-theme="light"] .role-modal-card {
+  background: #FFFFFF;
+  border-color: #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .topbar-brand-text h2,
+[data-theme="light"] .kpi-details h3,
+[data-theme="light"] .engine-title-group strong,
+[data-theme="light"] .engine-meta-item strong,
+[data-theme="light"] .iam-header-title h3 {
+  color: #172033;
+}
+
+[data-theme="light"] .iam-search-box,
+[data-theme="light"] .iam-search-box input,
+[data-theme="light"] .engine-toggle-switch,
+[data-theme="light"] .role-select-box,
+[data-theme="light"] .role-select-box option,
+[data-theme="light"] .admin-form-group input,
+[data-theme="light"] .admin-form-group select {
+  background: #FFFFFF;
+  border-color: #CBD5E1;
+  color: #172033;
+}
+
+/* ============================================================================
+   10. OMNI COPILOT DRAWER
+   ============================================================================ */
+[data-theme="light"] .omni-copilot-launcher {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+[data-theme="light"] .omni-copilot-container {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+}
+
+[data-theme="light"] .copilot-header,
+[data-theme="light"] .copilot-chips-tray,
+[data-theme="light"] .copilot-input-form,
+[data-theme="light"] .copilot-footer-hint {
+  background: #F0F3F8;
+  border-color: #E2E8F0;
+}
+
+[data-theme="light"] .copilot-title-group h4,
+[data-theme="light"] .copilot-msg-row.omni .msg-bubble,
+[data-theme="light"] .copilot-input-field {
+  color: #172033;
+}
+
+[data-theme="light"] .copilot-msg-row.omni .msg-bubble,
+[data-theme="light"] .copilot-input-field,
+[data-theme="light"] .copilot-mic-btn,
+[data-theme="light"] .context-action-btn {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+/* ============================================================================
+   11. SHARED INTERACTIVE CONTROLS, BUTTONS, CHARTS & DETAILS
+   ============================================================================ */
+[data-theme="light"] .action-btn-secondary {
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  color: #172033;
+}
+
+[data-theme="light"] .action-btn-secondary:hover {
+  background: #EFF6FF;
+  border-color: #2563EB;
+  color: #2563EB;
+}
+
+[data-theme="light"] select,
+[data-theme="light"] option {
+  background-color: #FFFFFF;
+  color: #172033;
+}
+
+[data-theme="light"] details summary {
+  color: #172033;
+}
+
+[data-theme="light"] .chart-bar-label,
+[data-theme="light"] .chart-day {
+  color: #64748B;
+}
+
+[data-theme="light"] .empty-state,
+[data-theme="light"] .loading-state {
+  color: #475569;
+}
+
+[data-theme="light"] .admin-exec-root {
+  background: #F8FAFC;
+  color: #172033;
+}
+
+[data-theme="light"] .toolbar-search-box input,
+[data-theme="light"] .input-with-icon input {
+  background: #FFFFFF;
+  border-color: #CBD5E1;
+  color: #172033;
+}
+
+[data-theme="light"] .dropzone-box:hover,
+[data-theme="light"] .btn-select-file:hover,
+[data-theme="light"] .btn-view-dossier:hover {
+  background: #F1F5F9;
+  border-color: #2563EB;
+  color: #172033;
+}
+
+[data-theme="light"] .copilot-code-pre {
+  color: #0F172A !important;
+}
+
+/* Strengthened Status Pills & Badges for Light Backgrounds */
+[data-theme="light"] .verdict-clean,
+[data-theme="light"] .check-status-pill.pill-safe,
+[data-theme="light"] .status-blocked,
+[data-theme="light"] .status-mitigated,
+[data-theme="light"] .pill-clean,
+[data-theme="light"] .proc-status-pill.protected,
+[data-theme="light"] .engine-status-pill.online,
+[data-theme="light"] .live-shield-pill,
+[data-theme="light"] .live-engine-pill,
+[data-theme="light"] .live-endpoint-pill,
+[data-theme="light"] .live-compliance-pill {
+  color: #047857;
+}
+
+[data-theme="light"] .stat-card p,
+[data-theme="light"] .stat-card span,
+[data-theme="light"] .dashboard-card p,
+[data-theme="light"] .module-card p,
+[data-theme="light"] .threat-stat-card p,
+[data-theme="light"] .report-stat-card .stat-card-top,
+[data-theme="light"] .endpoint-stat-card p,
+[data-theme="light"] .card-header p,
+[data-theme="light"] .option-row p,
+[data-theme="light"] .toggle-row p,
+[data-theme="light"] .form-action-box p,
+[data-theme="light"] .theme-option-desc,
+[data-theme="light"] .history-header p,
+[data-theme="light"] .reports-header p {
+  color: #475569;
+}
+
+[data-theme="light"] .nav-item {
+  color: #334155;
+}
+
+[data-theme="light"] .tab-btn {
+  color: #475569;
+}

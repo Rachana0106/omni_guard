@@ -1,0 +1,20 @@
+{
+  "backend_url": "http://127.0.0.1:8000",
+  "agent_id": null,
+  "agent_token": null,
+  "monitored_folders": [
+    "C:\\Users\\YOUR_USERNAME\\Downloads",
+    "C:\\Users\\YOUR_USERNAME\\Desktop",
+    "C:\\Users\\YOUR_USERNAME\\Documents"
+  ],
+  "exclusions": [
+    ".tmp",
+    ".crdownload",
+    ".part",
+    "node_modules",
+    ".git"
+  ],
+  "paused": false,
+  "enable_defender": true,
+  "heartbeat_interval": 15
+}

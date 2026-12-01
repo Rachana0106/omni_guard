@@ -1,6 +1,32 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, ShieldCheck } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ShieldCheck } from "lucide-react";
 import { useNavigate } from "react-router";
+import { API_BASE } from "../services/api";
+
+// Deduplicate single-use OAuth code exchange across React StrictMode double-mounts
+const pendingOAuthExchanges = new Map();
+
+function exchangeOAuthCodeOnce(code) {
+  if (pendingOAuthExchanges.has(code)) {
+    return pendingOAuthExchanges.get(code);
+  }
+  const promise = (async () => {
+    const res = await fetch(`${API_BASE}/auth/google/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.access_token || !data.user) {
+      throw new Error(
+        data.detail || "Google authentication code is invalid or expired. Please sign in again."
+      );
+    }
+    return data;
+  })();
+  pendingOAuthExchanges.set(code, promise);
+  return promise;
+}
 
 function AuthTransition() {
   const navigate = useNavigate();
@@ -8,62 +34,92 @@ function AuthTransition() {
   const [progress, setProgress] = useState(0);
   const [verified, setVerified] = useState(false);
   const [ready, setReady] = useState(false);
+  const [authError, setAuthError] = useState("");
 
   useEffect(() => {
-    // Check if this is a social login callback (Google / Microsoft)
+    let active = true;
+    let progressTimer = null;
+    let verifiedTimer = null;
+    let readyTimer = null;
+    let navigateTimer = null;
+
+    const startTransition = () => {
+      if (!active) return;
+      progressTimer = setInterval(() => {
+        setProgress((prev) => {
+          if (prev >= 100) {
+            clearInterval(progressTimer);
+            return 100;
+          }
+          return prev + 5;
+        });
+      }, 70);
+
+      verifiedTimer = setTimeout(() => {
+        setVerified(true);
+      }, 700);
+
+      readyTimer = setTimeout(() => {
+        setReady(true);
+      }, 1800);
+
+      navigateTimer = setTimeout(() => {
+        navigate("/dashboard", { replace: true });
+      }, 2600);
+    };
+
     const params = new URLSearchParams(window.location.search);
-    const name = params.get("name");
-    const email = params.get("email");
-    const provider = params.get("provider");
-    const role = params.get("role") || "Security Analyst";
-    const isAdmin = params.get("is_admin") === "true";
+    const code = params.get("code");
+    const oauthError = params.get("oauth_error");
 
-    if (name && email && provider) {
-      const user = {
-        name,
-        email,
-        provider,
-        role,
-        is_admin: isAdmin,
-      };
-
-      localStorage.setItem("omniUser", JSON.stringify(user));
-      localStorage.setItem("omniLoggedIn", "true");
-
-      // Clear any previous demo flags
-      localStorage.removeItem("omniDemoActive");
-      localStorage.removeItem("omniDemoExpiresAt");
+    if (code || oauthError) {
+      window.history.replaceState({}, "", "/auth-success");
     }
 
-
-    const progressTimer = setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 100) {
-          clearInterval(progressTimer);
-          return 100;
-        }
-
-        return prev + 5;
+    if (oauthError) {
+      Promise.resolve().then(() => {
+        if (active) setAuthError(oauthError);
       });
-    }, 70);
+      return () => {
+        active = false;
+      };
+    }
 
-    const verifiedTimer = setTimeout(() => {
-      setVerified(true);
-    }, 700);
-
-    const readyTimer = setTimeout(() => {
-      setReady(true);
-    }, 1800);
-
-    const navigateTimer = setTimeout(() => {
-      navigate("/dashboard");
-    }, 2600);
+    if (code) {
+      exchangeOAuthCodeOnce(code)
+        .then((data) => {
+          localStorage.setItem("omniUser", JSON.stringify(data.user));
+          localStorage.setItem("omniLoggedIn", "true");
+          localStorage.setItem("omniToken", data.access_token);
+          localStorage.removeItem("omniDemoActive");
+          localStorage.removeItem("omniDemoExpiresAt");
+          window.dispatchEvent(new Event("omni-auth-changed"));
+          startTransition();
+        })
+        .catch((err) => {
+          if (!active) return;
+          if (localStorage.getItem("omniToken") && localStorage.getItem("omniLoggedIn") === "true") {
+            startTransition();
+            return;
+          }
+          setAuthError(
+            err.message || "Google authentication failed or expired. Please sign in again."
+          );
+        });
+    } else if (localStorage.getItem("omniToken") && localStorage.getItem("omniLoggedIn") === "true") {
+      startTransition();
+    } else {
+      Promise.resolve().then(() => {
+        if (active) setAuthError("Authentication failed or session code missing. Please sign in again.");
+      });
+    }
 
     return () => {
-      clearInterval(progressTimer);
-      clearTimeout(verifiedTimer);
-      clearTimeout(readyTimer);
-      clearTimeout(navigateTimer);
+      active = false;
+      if (progressTimer) clearInterval(progressTimer);
+      if (verifiedTimer) clearTimeout(verifiedTimer);
+      if (readyTimer) clearTimeout(readyTimer);
+      if (navigateTimer) clearTimeout(navigateTimer);
     };
   }, [navigate]);
 
@@ -90,10 +146,46 @@ function AuthTransition() {
 
         <p className="transition-subtitle">Unified Threat Protection System</p>
 
-        <div className={`verified-message ${verified ? "show" : ""}`}>
-          <CheckCircle2 size={18} />
-          IDENTITY VERIFIED
-        </div>
+        {authError ? (
+          <div
+            role="alert"
+            style={{
+              marginTop: "20px",
+              padding: "16px 20px",
+              borderRadius: "12px",
+              border: "1px solid rgba(239, 68, 68, 0.45)",
+              background: "rgba(239, 68, 68, 0.12)",
+              color: "#fecaca",
+              textAlign: "center",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", fontWeight: 700, marginBottom: "8px" }}>
+              <AlertTriangle size={18} />
+              <span>AUTHENTICATION FAILED</span>
+            </div>
+            <p style={{ margin: "0 0 14px 0", fontSize: "14px", lineHeight: 1.5 }}>{authError}</p>
+            <button
+              type="button"
+              onClick={() => navigate("/?oauth_error=" + encodeURIComponent(authError), { replace: true })}
+              style={{
+                padding: "8px 18px",
+                borderRadius: "8px",
+                border: "none",
+                background: "#ef4444",
+                color: "#ffffff",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              Return to Sign In
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className={`verified-message ${verified ? "show" : ""}`}>
+              <CheckCircle2 size={18} />
+              IDENTITY VERIFIED
+            </div>
 
         <div className="initializing-section">
           <div className="initializing-header">
@@ -122,10 +214,12 @@ function AuthTransition() {
           <ModuleStatus name="ENDPOINT MONITOR" active={progress >= 90} />
         </div>
 
-        <div className={`system-ready ${ready ? "show" : ""}`}>
-          <ShieldCheck size={18} />
-          SYSTEM READY
-        </div>
+            <div className={`system-ready ${ready ? "show" : ""}`}>
+              <ShieldCheck size={18} />
+              SYSTEM READY
+            </div>
+          </>
+        )}
       </div>
     </main>
   );

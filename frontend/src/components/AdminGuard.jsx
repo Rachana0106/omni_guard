@@ -1,68 +1,136 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
+import { API_BASE } from "../services/api";
 import {
-  ShieldAlert,
   ArrowLeft,
-  KeyRound,
   Lock,
   Eye,
   EyeOff,
   ShieldCheck,
-  UserCheck,
   AlertCircle,
-  Sparkles,
+  KeyRound,
 } from "lucide-react";
 
-const SUPER_ADMINS = [
-  {
-    name: "Rachana",
-    title: "Chief Information Security Officer (CISO)",
-    role: "Super Admin (Level 5 Root)",
-    avatar: "R",
-    email: "rachana@omni-guard.local",
-    color: "#f59e0b",
-  },
-  {
-    name: "Hasti",
-    title: "Platform Operations Director",
-    role: "Super Admin (Level 5 Root)",
-    avatar: "H",
-    email: "hasti@omni-guard.local",
-    color: "#38bdf8",
-  },
-  {
-    name: "Ridhish",
-    title: "Threat Architecture Lead",
-    role: "Super Admin (Level 5 Root)",
-    avatar: "R",
-    email: "ridhish@omni-guard.local",
-    color: "#a855f7",
-  },
-];
+function isTokenValid(token) {
+  if (!token || typeof token !== "string") return false;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+    if (!payload.exp) return false;
+    return payload.exp * 1000 > Date.now() + 5000;
+  } catch {
+    return false;
+  }
+}
 
 export default function AdminGuard({ children }) {
   const navigate = useNavigate();
 
-  // Check if an active verified admin session already exists in sessionStorage
   const [adminSession, setAdminSession] = useState(() => {
     try {
+      const token = sessionStorage.getItem("omniAdminToken");
       const stored = sessionStorage.getItem("omniAdminSession");
-      return stored ? JSON.parse(stored) : null;
+      if (stored && isTokenValid(token)) {
+        return JSON.parse(stored);
+      }
+      sessionStorage.removeItem("omniAdminSession");
+      sessionStorage.removeItem("omniAdminToken");
+      return null;
     } catch {
       return null;
     }
   });
 
-  const [selectedAdmin, setSelectedAdmin] = useState("Rachana");
+  const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
+  // First-login mandatory password change state
+  const [requirePwdChange, setRequirePwdChange] = useState(false);
+  const [pendingSession, setPendingSession] = useState(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+
+  useEffect(() => {
+    const onExpired = () => {
+      sessionStorage.removeItem("omniAdminSession");
+      sessionStorage.removeItem("omniAdminToken");
+      setAdminSession(null);
+      setErrorMsg("Your administrator session expired. Please sign in again.");
+    };
+    window.addEventListener("omniAdminExpired", onExpired);
+    return () => window.removeEventListener("omniAdminExpired", onExpired);
+  }, []);
+
+  // Verify/renew existing session on mount
+  useEffect(() => {
+    const token = sessionStorage.getItem("omniAdminToken");
+    if (!adminSession || !token) return;
+    fetch(`${API_BASE}/api/admin/refresh`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          sessionStorage.removeItem("omniAdminSession");
+          sessionStorage.removeItem("omniAdminToken");
+          setAdminSession(null);
+          return;
+        }
+        const data = await res.json();
+        if (data.access_token) {
+          sessionStorage.setItem("omniAdminToken", data.access_token);
+          localStorage.setItem("omniToken", data.access_token);
+        }
+        if (data.require_password_change) {
+          setPendingSession(data.admin || adminSession);
+          setRequirePwdChange(true);
+        }
+      })
+      .catch(() => {
+        // Keep current valid JWT if network hiccups
+      });
+  }, []);
+
+  const finalizeAdminSession = (sessionData, adminToken) => {
+    const normalizedSession = { ...(sessionData || {}), name: "admin", role: "Admin" };
+    sessionStorage.setItem("omniAdminSession", JSON.stringify(normalizedSession));
+    if (adminToken) {
+      sessionStorage.setItem("omniAdminToken", adminToken);
+      localStorage.setItem("omniToken", adminToken);
+    }
+    const rawUser = localStorage.getItem("omniUser");
+    const baseUser = rawUser ? JSON.parse(rawUser) : {};
+    localStorage.setItem(
+      "omniUser",
+      JSON.stringify({
+        ...baseUser,
+        name: "admin",
+        email: normalizedSession.email || "admin@omni-guard.local",
+        role: "Admin",
+        is_admin: true,
+        permissions: [
+          "engine_control",
+          "user_management",
+          "policy_override",
+          "emergency_lockdown",
+          "audit_export",
+          "feedback_management",
+          "read_telemetry",
+          "execute_scans",
+        ],
+      })
+    );
+    setAdminSession(normalizedSession);
+  };
+
   const handleAdminLogin = async (e) => {
     if (e) e.preventDefault();
-    if (!password.trim()) {
-      setErrorMsg("Master administrator passphrase is required.");
+    if (!username.trim() || !password.trim()) {
+      setErrorMsg("Administrator username and password are required.");
       return;
     }
 
@@ -70,66 +138,76 @@ export default function AdminGuard({ children }) {
     setErrorMsg("");
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/verify-access", {
+      const res = await fetch(`${API_BASE}/api/admin/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          admin_name: selectedAdmin,
+          username: username.trim(),
           password: password.trim(),
         }),
       });
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.detail || "Authentication challenge failed.");
+        throw new Error(data.detail || "Administrator authentication failed.");
       }
 
-      // Store verified admin session
-      const sessionData = data.admin || {
-        name: selectedAdmin,
-        role: "Super Admin",
-        level: "Level 5 Root",
-      };
-      sessionStorage.setItem("omniAdminSession", JSON.stringify(sessionData));
-      
-      const adminToken = data.access_token || sessionData.session_token || sessionData.token;
-      if (adminToken) {
+      const adminToken = data.access_token || data.token || data.admin?.session_token;
+      const sessionData = data.admin || { name: "admin", role: "Admin" };
+
+      if (data.require_password_change) {
         sessionStorage.setItem("omniAdminToken", adminToken);
-        localStorage.setItem("omniToken", adminToken);
+        setPendingSession({ sessionData, adminToken });
+        setRequirePwdChange(true);
+      } else {
+        finalizeAdminSession(sessionData, adminToken);
       }
-      
-      // Also ensure omniUser is elevated in localStorage
-      const rawUser = localStorage.getItem("omniUser");
-      const baseUser = rawUser ? JSON.parse(rawUser) : {};
-      localStorage.setItem(
-        "omniUser",
-        JSON.stringify({
-          ...baseUser,
-          name: selectedAdmin,
-          role: "Super Admin",
-          is_admin: true,
-          permissions: [
-            "engine_control",
-            "user_management",
-            "policy_override",
-            "emergency_lockdown",
-            "audit_export",
-            "read_telemetry",
-            "execute_scans",
-          ],
-        })
-      );
-
-      setAdminSession(sessionData);
     } catch (err) {
-      setErrorMsg(err.message || "Invalid master administrator passphrase.");
+      setErrorMsg(err.message || "Invalid administrator credentials.");
     } finally {
       setIsLoading(false);
     }
   };
 
-  // If already authenticated with master password, render the Admin Panel
-  if (adminSession) {
+  const handleFirstLoginPasswordChange = async (e) => {
+    e.preventDefault();
+    if (!newPassword || newPassword !== confirmPassword) {
+      setErrorMsg("New password and confirmation do not match.");
+      return;
+    }
+    setIsLoading(true);
+    setErrorMsg("");
+    try {
+      const token = pendingSession?.adminToken || sessionStorage.getItem("omniAdminToken");
+      const res = await fetch(`${API_BASE}/api/admin/change-master-password`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          current_password: password.trim(),
+          new_password: newPassword,
+          confirm_password: confirmPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Password update failed.");
+      }
+      setRequirePwdChange(false);
+      finalizeAdminSession(pendingSession?.sessionData, token);
+      setPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch (err) {
+      setErrorMsg(err.message || "Failed to update administrator password.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  if (adminSession && !requirePwdChange) {
     return children;
   }
 
@@ -137,10 +215,10 @@ export default function AdminGuard({ children }) {
     <div
       style={{
         minHeight: "100vh",
-        background: "#07080c",
+        background: "var(--bg-surface-deep)",
         backgroundImage:
           "radial-gradient(circle at 50% 15%, rgba(245, 158, 11, 0.09) 0%, transparent 60%), radial-gradient(circle at 85% 85%, rgba(239, 68, 68, 0.06) 0%, transparent 50%)",
-        color: "#f8fafc",
+        color: "var(--text-primary)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -151,18 +229,17 @@ export default function AdminGuard({ children }) {
     >
       <div
         style={{
-          maxWidth: "560px",
+          maxWidth: "480px",
           width: "100%",
-          background: "rgba(14, 17, 26, 0.96)",
+          background: "var(--bg-surface)",
           border: "1px solid rgba(245, 158, 11, 0.3)",
           boxShadow: "0 25px 60px rgba(0, 0, 0, 0.85), 0 0 35px rgba(245, 158, 11, 0.12)",
           borderRadius: "16px",
-          padding: "36px 32px",
+          padding: "34px 30px",
           position: "relative",
           overflow: "hidden",
         }}
       >
-        {/* Top Gold Hazard Bar */}
         <div
           style={{
             position: "absolute",
@@ -174,7 +251,6 @@ export default function AdminGuard({ children }) {
           }}
         />
 
-        {/* Clearance Badge */}
         <div
           style={{
             display: "inline-flex",
@@ -193,269 +269,237 @@ export default function AdminGuard({ children }) {
           }}
         >
           <Lock size={12} />
-          ROOT GOVERNANCE GATEWAY • LEVEL 5
+          ADMIN GOVERNANCE GATEWAY
         </div>
 
-        {/* Title & Description */}
-        <div style={{ marginBottom: "22px" }}>
-          <h2 style={{ margin: "0 0 6px 0", fontSize: "22px", fontWeight: "800", color: "#fff", letterSpacing: "0.5px" }}>
-            Admin Master Password Authentication
+        <div style={{ marginBottom: "20px" }}>
+          <h2 style={{ margin: "0 0 6px 0", fontSize: "21px", fontWeight: "800", color: "var(--text-primary)" }}>
+            {requirePwdChange ? "Change Initial Admin Password" : "Administrator Authentication"}
           </h2>
-          <p style={{ margin: 0, fontSize: "12.5px", color: "#94a3b8", lineHeight: "1.5" }}>
-            The Root Governance Console controls all platform software, defense daemons, IAM operator privileges, and host task killswitches. Access is synchronized for the 3 platform Super Admins.
+          <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)", lineHeight: "1.5" }}>
+            {requirePwdChange
+              ? "Security policy requires updating the initial administrator password after your first login."
+              : "Sign in with the unified administrator account (admin) to access platform governance, IAM, and security controls."}
           </p>
         </div>
 
-        {/* 3 Super Admins Selection Grid */}
-        <div style={{ marginBottom: "20px" }}>
-          <label style={{ display: "block", fontSize: "11.5px", fontWeight: "600", color: "#cbd5e1", marginBottom: "8px" }}>
-            Select Administrator Identity:
-          </label>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px" }}>
-            {SUPER_ADMINS.map((adm) => {
-              const isSelected = selectedAdmin === adm.name;
-              return (
-                <button
-                  key={adm.name}
-                  type="button"
-                  onClick={() => {
-                    setSelectedAdmin(adm.name);
+        {!requirePwdChange ? (
+          <form onSubmit={handleAdminLogin}>
+            <div style={{ marginBottom: "14px" }}>
+              <label style={{ display: "block", fontSize: "12px", color: "var(--text-secondary)", fontWeight: "600", marginBottom: "6px" }}>
+                Administrator Username:
+              </label>
+              <div style={{ position: "relative" }}>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    setErrorMsg("");
+                  }}
+                  placeholder="admin"
+                  style={{
+                    width: "100%",
+                    background: "var(--bg-surface-deep)",
+                    border: "1px solid rgba(245, 158, 11, 0.35)",
+                    borderRadius: "8px",
+                    padding: "11px 14px",
+                    color: "#fff",
+                    fontSize: "13px",
+                    outline: "none",
+                    boxSizing: "border-box",
+                  }}
+                />
+              </div>
+            </div>
+
+            <div style={{ marginBottom: "18px" }}>
+              <label style={{ display: "block", fontSize: "12px", color: "var(--text-secondary)", fontWeight: "600", marginBottom: "6px" }}>
+                Administrator Password:
+              </label>
+              <div style={{ position: "relative" }}>
+                <input
+                  type={showPassword ? "text" : "password"}
+                  placeholder="Enter administrator password..."
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
                     setErrorMsg("");
                   }}
                   style={{
-                    background: isSelected ? "rgba(245, 158, 11, 0.18)" : "#090b10",
-                    border: `1.5px solid ${isSelected ? "#f59e0b" : "rgba(255, 255, 255, 0.08)"}`,
-                    borderRadius: "10px",
-                    padding: "12px 8px",
-                    textAlign: "center",
+                    width: "100%",
+                    background: "var(--bg-surface-deep)",
+                    border: "1px solid rgba(245, 158, 11, 0.35)",
+                    borderRadius: "8px",
+                    padding: "11px 42px 11px 14px",
+                    color: "#fff",
+                    fontSize: "13px",
+                    fontFamily: "monospace",
+                    outline: "none",
+                    boxSizing: "border-box",
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  style={{
+                    position: "absolute",
+                    right: "12px",
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    background: "transparent",
+                    border: "none",
+                    color: "var(--text-secondary)",
                     cursor: "pointer",
-                    transition: "all 0.2s ease",
-                    boxShadow: isSelected ? "0 0 16px rgba(245, 158, 11, 0.25)" : "none",
                   }}
                 >
-                  <div
-                    style={{
-                      width: "36px",
-                      height: "36px",
-                      borderRadius: "50%",
-                      background: isSelected ? "#f59e0b" : "rgba(255, 255, 255, 0.05)",
-                      color: isSelected ? "#07080c" : adm.color,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      margin: "0 auto 8px",
-                      fontWeight: "800",
-                      fontSize: "14px",
-                    }}
-                  >
-                    {adm.avatar}
-                  </div>
-                  <strong style={{ display: "block", fontSize: "13px", color: isSelected ? "#fff" : "#cbd5e1" }}>
-                    {adm.name}
-                  </strong>
-                  <small style={{ display: "block", fontSize: "10px", color: isSelected ? "#fbbf24" : "#64748b", marginTop: "2px" }}>
-                    Super Admin
-                  </small>
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Selected Administrator Role Info Card */}
-        {(() => {
-          const currentAdm = SUPER_ADMINS.find((a) => a.name === selectedAdmin);
-          return (
-            <div
-              style={{
-                background: "#090b10",
-                border: "1px solid rgba(255, 255, 255, 0.06)",
-                borderRadius: "8px",
-                padding: "10px 14px",
-                marginBottom: "20px",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                fontSize: "11.5px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <UserCheck size={14} color="#f59e0b" />
-                <span style={{ color: "#94a3b8" }}>Designation:</span>
-                <strong style={{ color: "#e2e8f0" }}>{currentAdm?.title}</strong>
               </div>
-              <span
+            </div>
+
+            {errorMsg && (
+              <div
                 style={{
-                  background: "rgba(245, 158, 11, 0.15)",
-                  color: "#fbbf24",
-                  padding: "2px 8px",
-                  borderRadius: "4px",
-                  fontWeight: "700",
-                  fontSize: "10px",
+                  background: "rgba(239, 68, 68, 0.12)",
+                  border: "1px solid rgba(239, 68, 68, 0.35)",
+                  borderRadius: "8px",
+                  padding: "10px 14px",
+                  marginBottom: "16px",
+                  color: "#fca5a5",
+                  fontSize: "12px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
                 }}
               >
-                LEVEL 5 ROOT
-              </span>
-            </div>
-          );
-        })()}
+                <AlertCircle size={15} color="#ef4444" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
 
-        {/* Password Form */}
-        <form onSubmit={handleAdminLogin}>
-          <div style={{ marginBottom: "16px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
-              <label style={{ fontSize: "12px", color: "#cbd5e1", fontWeight: "600" }}>
-                Shared Master Admin Passphrase:
+            <button
+              type="submit"
+              disabled={isLoading}
+              style={{
+                width: "100%",
+                background: "linear-gradient(135deg, #f59e0b, #d97706)",
+                color: "var(--bg-surface-deep)",
+                border: "none",
+                borderRadius: "8px",
+                padding: "12px",
+                fontSize: "13.5px",
+                fontWeight: "700",
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "8px",
+                marginBottom: "12px",
+              }}
+            >
+              <ShieldCheck size={16} />
+              <span>{isLoading ? "Authenticating..." : "Sign In as admin"}</span>
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleFirstLoginPasswordChange}>
+            <div style={{ marginBottom: "14px" }}>
+              <label style={{ display: "block", fontSize: "12px", color: "var(--text-secondary)", fontWeight: "600", marginBottom: "6px" }}>
+                New Administrator Password:
               </label>
-              <span style={{ fontSize: "11px", color: "#64748b" }}>Synchronized for Hasti, Ridhish & Rachana</span>
-            </div>
-            <div style={{ position: "relative" }}>
               <input
-                type={showPassword ? "text" : "password"}
-                placeholder="Enter master admin password..."
-                value={password}
+                type="password"
+                value={newPassword}
                 onChange={(e) => {
-                  setPassword(e.target.value);
+                  setNewPassword(e.target.value);
                   setErrorMsg("");
                 }}
+                placeholder="Min 8 chars, upper, lower, digit, symbol"
                 style={{
                   width: "100%",
-                  background: "#07080c",
+                  background: "var(--bg-surface-deep)",
                   border: "1px solid rgba(245, 158, 11, 0.35)",
                   borderRadius: "8px",
-                  padding: "12px 42px 12px 14px",
+                  padding: "11px 14px",
                   color: "#fff",
                   fontSize: "13px",
-                  fontFamily: "monospace",
-                  letterSpacing: "1px",
-                  outline: "none",
                   boxSizing: "border-box",
                 }}
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
+            </div>
+
+            <div style={{ marginBottom: "16px" }}>
+              <label style={{ display: "block", fontSize: "12px", color: "var(--text-secondary)", fontWeight: "600", marginBottom: "6px" }}>
+                Confirm New Password:
+              </label>
+              <input
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => {
+                  setConfirmPassword(e.target.value);
+                  setErrorMsg("");
+                }}
+                placeholder="Re-enter new password"
                 style={{
-                  position: "absolute",
-                  right: "12px",
-                  top: "50%",
-                  transform: "translateY(-50%)",
-                  background: "transparent",
-                  border: "none",
-                  color: "#64748b",
-                  cursor: "pointer",
+                  width: "100%",
+                  background: "var(--bg-surface-deep)",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  borderRadius: "8px",
+                  padding: "11px 14px",
+                  color: "#fff",
+                  fontSize: "13px",
+                  boxSizing: "border-box",
+                }}
+              />
+            </div>
+
+            {errorMsg && (
+              <div
+                style={{
+                  background: "rgba(239, 68, 68, 0.12)",
+                  border: "1px solid rgba(239, 68, 68, 0.35)",
+                  borderRadius: "8px",
+                  padding: "10px 14px",
+                  marginBottom: "16px",
+                  color: "#fca5a5",
+                  fontSize: "12px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
                 }}
               >
-                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
-            </div>
-          </div>
+                <AlertCircle size={15} color="#ef4444" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
 
-          {/* Quick-fill Helper Chips */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              marginBottom: "20px",
-              flexWrap: "wrap",
-            }}
-          >
-            <span style={{ fontSize: "11px", color: "#64748b" }}>Quick Fill:</span>
             <button
-              type="button"
-              onClick={() => {
-                setPassword("OmniAdmin@2026!");
-                setErrorMsg("");
-              }}
+              type="submit"
+              disabled={isLoading}
               style={{
-                background: "rgba(245, 158, 11, 0.12)",
-                border: "1px solid rgba(245, 158, 11, 0.3)",
-                color: "#fbbf24",
-                padding: "3px 8px",
-                borderRadius: "4px",
-                fontSize: "11px",
-                fontFamily: "monospace",
-                cursor: "pointer",
-              }}
-            >
-              OmniAdmin@2026!
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPassword("Admin@123");
-                setErrorMsg("");
-              }}
-              style={{
-                background: "rgba(255, 255, 255, 0.05)",
-                border: "1px solid rgba(255, 255, 255, 0.1)",
-                color: "#94a3b8",
-                padding: "3px 8px",
-                borderRadius: "4px",
-                fontSize: "11px",
-                fontFamily: "monospace",
-                cursor: "pointer",
-              }}
-            >
-              Admin@123
-            </button>
-          </div>
-
-          {/* Error Message */}
-          {errorMsg && (
-            <div
-              style={{
-                background: "rgba(239, 68, 68, 0.12)",
-                border: "1px solid rgba(239, 68, 68, 0.35)",
+                width: "100%",
+                background: "linear-gradient(135deg, #f59e0b, #d97706)",
+                color: "var(--bg-surface-deep)",
+                border: "none",
                 borderRadius: "8px",
-                padding: "10px 14px",
-                marginBottom: "18px",
-                color: "#fca5a5",
-                fontSize: "12px",
+                padding: "12px",
+                fontSize: "13.5px",
+                fontWeight: "700",
+                cursor: "pointer",
                 display: "flex",
                 alignItems: "center",
+                justifyContent: "center",
                 gap: "8px",
+                marginBottom: "12px",
               }}
             >
-              <AlertCircle size={15} color="#ef4444" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
+              <KeyRound size={16} />
+              <span>{isLoading ? "Updating..." : "Update Password & Continue"}</span>
+            </button>
+          </form>
+        )}
 
-          {/* Submit Button */}
-          <button
-            type="submit"
-            disabled={isLoading}
-            style={{
-              width: "100%",
-              background: "linear-gradient(135deg, #f59e0b, #d97706)",
-              color: "#07080c",
-              border: "none",
-              borderRadius: "8px",
-              padding: "13px",
-              fontSize: "13.5px",
-              fontWeight: "700",
-              letterSpacing: "0.5px",
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "8px",
-              boxShadow: "0 4px 20px rgba(245, 158, 11, 0.3)",
-              marginBottom: "12px",
-            }}
-          >
-            <ShieldCheck size={16} />
-            <span>
-              {isLoading
-                ? "Validating Root Credentials..."
-                : `Authenticate as Super Admin ${selectedAdmin}`}
-            </span>
-          </button>
-        </form>
-
-        {/* Return to Dashboard */}
         <button
           type="button"
           onClick={() => navigate("/dashboard")}
@@ -463,7 +507,7 @@ export default function AdminGuard({ children }) {
             width: "100%",
             background: "transparent",
             border: "1px solid rgba(255, 255, 255, 0.1)",
-            color: "#94a3b8",
+            color: "var(--text-secondary)",
             borderRadius: "8px",
             padding: "10px",
             fontSize: "12px",

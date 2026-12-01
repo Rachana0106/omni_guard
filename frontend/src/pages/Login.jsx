@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect } from "react";
 import { useNavigate } from "react-router";
+import { API_BASE } from "../services/api";
 import {
   Lock,
   Mail,
@@ -16,21 +17,28 @@ import {
 export default function Login() {
   const navigate = useNavigate();
 
+  const initialParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const initialTab = initialParams?.get("tab") === "signup" ? "signup" : "login";
+  const initialEmail = initialParams?.get("email") || "";
+
   // Tab State: "login" | "signup"
-  const [activeTab, setActiveTab] = useState("login");
+  const [activeTab, setActiveTab] = useState(initialTab);
+  // Two-step Login State: "email" | "password" | "not_found"
+  const [loginStep, setLoginStep] = useState("email");
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
 
-  // Form Fields - strictly empty defaults
+  // Form Fields - strictly empty defaults unless pre-filled from recovery redirect
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
   // Status & Validation
+  const initialOauthError = initialParams?.get("oauth_error") || "";
   const [errors, setErrors] = useState({});
-  const [serverError, setServerError] = useState("");
+  const [serverError, setServerError] = useState(initialOauthError);
   const [loading, setLoading] = useState(false);
 
   // Email Verification States
@@ -55,7 +63,7 @@ export default function Login() {
   // Trigger floating avatar on desktop with greeting announcement
   const launchDesktopSentinel = async (userName) => {
     try {
-      await fetch("http://localhost:8000/api/agent/launch", {
+      await fetch(`${API_BASE}/api/agent/launch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ user_name: userName || "Operator" }),
@@ -70,8 +78,10 @@ export default function Login() {
     return {
       length: password.length >= 8,
       uppercase: /[A-Z]/.test(password),
+      lowercase: /[a-z]/.test(password),
       number: /[0-9]/.test(password),
-      special: /[!@#$%^&*(),.?":{}|<>_-]/.test(password),
+      special: /[^A-Za-z0-9]/.test(password),
+      noSpaces: !/\s/.test(password),
     };
   }, [password]);
 
@@ -101,33 +111,37 @@ export default function Login() {
         "Please enter a valid email address (e.g. name@domain.edu.in).";
     }
 
-    if (!password) {
+    if (activeTab === "login" && loginStep === "password" && !password) {
       errs.password = "Password is required.";
     }
 
     if (activeTab === "signup") {
       const trimmedName = name.trim();
-      const nameRegex = /^[A-Za-z]+(?:[ '-][A-Za-z]+)+$/;
+      const nameRegex = /^[A-Za-z]+(?:[ '-][A-Za-z]+)*$/;
 
       if (!trimmedName) {
         errs.name = "Full name is required.";
       } else if (/^\d+$/.test(trimmedName)) {
         errs.name = "Name cannot contain numbers only.";
-      } else if (trimmedName.length < 3) {
-        errs.name = "Name must be at least 3 characters.";
+      } else if (trimmedName.length < 2) {
+        errs.name = "Name must be at least 2 characters.";
       } else if (!nameRegex.test(trimmedName)) {
         errs.name =
           "Enter a valid full name with letters only (e.g. Harsh Makwana).";
       }
 
-      if (password.length < 8) {
+      if (!password) {
+        errs.password = "Password is required.";
+      } else if (password.length < 8) {
         errs.password = "Password must be at least 8 characters.";
       } else if (
         !passwordChecks.uppercase ||
+        !passwordChecks.lowercase ||
         !passwordChecks.number ||
-        !passwordChecks.special
+        !passwordChecks.special ||
+        !passwordChecks.noSpaces
       ) {
-        errs.password = "Password does not meet required complexity.";
+        errs.password = "Password must include uppercase, lowercase, number, special character, and no spaces.";
       }
 
       if (password !== confirmPassword) {
@@ -141,10 +155,54 @@ export default function Login() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (loading) return;
     setServerError("");
 
     if (!validate()) return;
     setLoading(true);
+
+    // Step 1 on Sign In: verify whether account exists before asking for password
+    if (activeTab === "login" && loginStep === "email") {
+      try {
+        const cleanEmail = email.trim().toLowerCase();
+        const res = await fetch(`${API_BASE}/auth/check-email`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: cleanEmail }),
+        });
+
+        let data = {};
+        try {
+          data = await res.json();
+        } catch {
+          data = {};
+        }
+
+        if (!res.ok) {
+          throw new Error(
+            data.detail || `Account lookup failed (HTTP ${res.status}). Please try again.`
+          );
+        }
+
+        if (data.exists) {
+          setLoginStep("password");
+          setPassword("");
+          setErrors({});
+        } else {
+          setLoginStep("not_found");
+          setPassword("");
+          setErrors({});
+        }
+      } catch (err) {
+        setServerError(
+          err.message ||
+            "Unable to reach the authentication server. Please check your connection and try again."
+        );
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
     const endpoint = activeTab === "signup" ? "/auth/signup" : "/auth/login";
     const payload =
@@ -153,7 +211,7 @@ export default function Login() {
         : { email: email.trim().toLowerCase(), password };
 
     try {
-      const res = await fetch(`http://localhost:8000${endpoint}`, {
+      const res = await fetch(`${API_BASE}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -161,7 +219,11 @@ export default function Login() {
 
       const data = await res.json();
       if (!res.ok)
-        throw new Error(data.detail || "Authentication request failed.");
+        throw new Error(
+          Array.isArray(data.detail)
+            ? data.detail.join(" • ")
+            : data.detail || "Authentication request failed."
+        );
 
       // Check if email verification is required
       if (data.requires_verification || data.status === "pending_verification") {
@@ -186,6 +248,7 @@ export default function Login() {
       if (data.access_token) {
         localStorage.setItem("omniToken", data.access_token);
       }
+      window.dispatchEvent(new Event("omni-auth-changed"));
 
       // Trigger OMNI Agent with user voice greeting
       await launchDesktopSentinel(activeUser.name);
@@ -211,7 +274,7 @@ export default function Login() {
 
     setVerificationLoading(true);
     try {
-      const res = await fetch("http://localhost:8000/auth/verify-email", {
+      const res = await fetch(`${API_BASE}/auth/verify-email`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -250,7 +313,7 @@ export default function Login() {
     setVerificationSuccessMessage("");
 
     try {
-      const res = await fetch("http://localhost:8000/auth/resend-verification", {
+      const res = await fetch(`${API_BASE}/auth/resend-verification`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -276,44 +339,43 @@ export default function Login() {
   };
 
   const handleGoogleLogin = () => {
-    launchDesktopSentinel("Google Operator");
-    window.location.href = "http://localhost:8000/auth/google/login";
+    const apiBase = API_BASE;
+    const originParam = encodeURIComponent(window.location.origin);
+    window.location.href = `${apiBase}/auth/google/login?next_origin=${originParam}`;
   };
 
   const handleDemoLogin = async () => {
+    if (loading) return;
     setLoading(true);
     setServerError("");
     try {
-      const res = await fetch("http://localhost:8000/auth/demo", {
+      const res = await fetch(`${API_BASE}/auth/demo`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" }
+        headers: { "Content-Type": "application/json" },
       });
       const data = await res.json();
-      const demoUser = data.user || {
-        name: "Demo Operator",
-        email: "demo@omni-guard.local",
-        role: "Security Analyst",
-      };
+      if (!res.ok) {
+        throw new Error(data.detail || "Demo access is currently unavailable.");
+      }
+      const demoUser = data.user;
+      if (!demoUser || !data.access_token) {
+        throw new Error("Invalid demo session response from server.");
+      }
       localStorage.setItem("omniLoggedIn", "true");
       localStorage.setItem("omniUser", JSON.stringify(demoUser));
-      if (data.access_token) {
-        localStorage.setItem("omniToken", data.access_token);
-      }
+      localStorage.setItem("omniToken", data.access_token);
       localStorage.setItem("omniDemoActive", "true");
-      // 2 hour demo expiry
-      localStorage.setItem("omniDemoExpiresAt", String(Date.now() + 2 * 60 * 60 * 1000));
+      localStorage.setItem(
+        "omniDemoExpiresAt",
+        String(Date.now() + 2 * 60 * 60 * 1000)
+      );
 
       await launchDesktopSentinel(demoUser.name);
       navigate("/dashboard");
-    } catch {
-      // Fallback
-      const demoUser = {
-        name: "Demo Operator",
-        email: "demo@omni-guard.local",
-      };
-      localStorage.setItem("omniLoggedIn", "true");
-      localStorage.setItem("omniUser", JSON.stringify(demoUser));
-      navigate("/dashboard");
+    } catch (err) {
+      setServerError(
+        err.message || "Unable to start demo session. Please check server connectivity."
+      );
     } finally {
       setLoading(false);
     }
@@ -484,6 +546,8 @@ export default function Login() {
                     className={`auth-tab ${activeTab === "login" ? "active" : ""}`}
                     onClick={() => {
                       setActiveTab("login");
+                      setLoginStep("email");
+                      setPassword("");
                       setErrors({});
                       setServerError("");
                     }}
@@ -495,6 +559,7 @@ export default function Login() {
                     className={`auth-tab ${activeTab === "signup" ? "active" : ""}`}
                     onClick={() => {
                       setActiveTab("signup");
+                      setLoginStep("email");
                       setErrors({});
                       setServerError("");
                     }}
@@ -503,7 +568,72 @@ export default function Login() {
                   </button>
                 </div>
 
-                {/* FORM */}
+                {/* ACCOUNT NOT FOUND PROMPT (NEW USER GUIDANCE) */}
+                {activeTab === "login" && loginStep === "not_found" ? (
+                  <div
+                    style={{
+                      background: "rgba(56, 189, 248, 0.08)",
+                      border: "1px solid rgba(56, 189, 248, 0.3)",
+                      borderRadius: "10px",
+                      padding: "18px",
+                      marginBottom: "18px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "8px",
+                        color: "#38bdf8",
+                        fontWeight: 700,
+                        fontSize: "14px",
+                        marginBottom: "8px",
+                      }}
+                    >
+                      <ShieldCheck size={18} />
+                      <span>Account Not Registered</span>
+                    </div>
+                    <p
+                      style={{
+                        margin: "0 0 14px",
+                        fontSize: "13px",
+                        color: "#cbd5e1",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      No account found with this email address. Please create an account first.
+                    </p>
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      <button
+                        type="button"
+                        className="main-auth-button"
+                        onClick={() => {
+                          setActiveTab("signup");
+                          setLoginStep("email");
+                          setPassword("");
+                          setConfirmPassword("");
+                          setErrors({});
+                          setServerError("");
+                        }}
+                      >
+                        CREATE ACCOUNT WITH THIS EMAIL
+                      </button>
+                      <button
+                        type="button"
+                        className="back-to-auth-btn"
+                        style={{ justifyContent: "center" }}
+                        onClick={() => {
+                          setLoginStep("email");
+                          setErrors({});
+                          setServerError("");
+                        }}
+                      >
+                        <ArrowLeft size={14} /> Use a different email
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                /* FORM */
                 <form onSubmit={handleSubmit} noValidate autoComplete="off">
                   {activeTab === "signup" && (
                     <div className="form-group">
@@ -526,25 +656,71 @@ export default function Login() {
                     </div>
                   )}
 
-                  <div className="form-group">
-                    <label>Email Address</label>
-                    <div className="password-box">
-                      <Mail size={16} className="input-icon" />
-                      <input
-                        type="email"
-                        name="operator_email_field"
-                        autoComplete="off"
-                        className={errors.email ? "input-error" : ""}
-                        placeholder={email ? "" : "name@example.edu.in"}
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                      />
+                  {activeTab === "login" && loginStep === "password" ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        background: "rgba(255,255,255,0.04)",
+                        border: "1px solid rgba(255,255,255,0.1)",
+                        borderRadius: "8px",
+                        padding: "10px 12px",
+                        marginBottom: "14px",
+                        fontSize: "13px",
+                        color: "#e2e8f0",
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        <Mail size={14} style={{ verticalAlign: "middle", marginRight: "6px", color: "var(--text-secondary)" }} />
+                        {email.trim().toLowerCase()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginStep("email");
+                          setPassword("");
+                          setErrors({});
+                          setServerError("");
+                        }}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          color: "#38bdf8",
+                          cursor: "pointer",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                        }}
+                      >
+                        Change
+                      </button>
                     </div>
-                    {errors.email && (
-                      <span className="field-error-text">{errors.email}</span>
-                    )}
-                  </div>
+                  ) : (
+                    <div className="form-group">
+                      <label>Email Address</label>
+                      <div className="password-box">
+                        <Mail size={16} className="input-icon" />
+                        <input
+                          type="email"
+                          name="operator_email_field"
+                          autoComplete="off"
+                          className={errors.email ? "input-error" : ""}
+                          placeholder={email ? "" : "name@example.edu.in"}
+                          value={email}
+                          onChange={(e) => {
+                            setEmail(e.target.value);
+                            if (errors.email) setErrors((prev) => ({ ...prev, email: "" }));
+                            if (serverError) setServerError("");
+                          }}
+                        />
+                      </div>
+                      {errors.email && (
+                        <span className="field-error-text">{errors.email}</span>
+                      )}
+                    </div>
+                  )}
 
+                  {(activeTab === "signup" || (activeTab === "login" && loginStep === "password")) && (
                   <div className="form-group">
                     <label>Password</label>
                     <div className="password-box">
@@ -552,11 +728,16 @@ export default function Login() {
                       <input
                         type={showPassword ? "text" : "password"}
                         name="operator_security_key"
-                        autoComplete="new-password"
+                        autoComplete={activeTab === "login" ? "current-password" : "new-password"}
+                        autoFocus={activeTab === "login" && loginStep === "password"}
                         className={errors.password ? "input-error" : ""}
                         placeholder={password ? "" : "••••••••••••"}
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (errors.password) setErrors((prev) => ({ ...prev, password: "" }));
+                          if (serverError) setServerError("");
+                        }}
                       />
                       <button
                         type="button"
@@ -624,6 +805,7 @@ export default function Login() {
                       </div>
                     )}
                   </div>
+                  )}
 
                   {activeTab === "signup" && (
                     <div className="form-group">
@@ -670,7 +852,7 @@ export default function Login() {
                     </div>
                   )}
 
-                  {activeTab === "login" && (
+                  {activeTab === "login" && loginStep === "password" && (
                     <div className="login-options-clean">
                       <label className="remember-checkbox-label">
                         <input
@@ -699,10 +881,13 @@ export default function Login() {
                     {loading
                       ? "VERIFYING..."
                       : activeTab === "login"
-                        ? "SIGN IN"
+                        ? loginStep === "email"
+                          ? "CONTINUE"
+                          : "SIGN IN"
                         : "CREATE ACCOUNT"}
                   </button>
                 </form>
+                )}
 
                 <div className="divider">
                   <span></span>

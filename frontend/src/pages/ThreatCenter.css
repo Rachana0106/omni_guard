@@ -1,6 +1,6 @@
 .threat-page {
   min-height: 100vh;
-  background-color: #0d0f14;
+  background-color: var(--bg-surface-deep);
   color: #e5e7eb;
   padding: 30px 40px;
   box-sizing: border-box;
@@ -64,32 +64,43 @@
 /* Stats */
 .threat-stats-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin-bottom: 24px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
 }
 
 .threat-stat-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  padding: 16px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  transition: border-color 0.15s ease;
+}
+
+.threat-stat-card.clickable {
+  cursor: pointer;
+}
+
+.threat-stat-card.clickable:hover,
+.threat-stat-card.active {
+  border-color: rgba(56, 189, 248, 0.55);
 }
 
 .threat-stat-card span {
-  font-size: 11px;
+  font-size: 10.5px;
   color: #64748b;
   text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
 
 .threat-stat-card h3 {
-  font-size: 24px;
-  margin: 4px 0 2px;
+  font-size: 18px;
+  margin: 2px 0;
   color: #fff;
 }
 
 .threat-stat-card small {
-  font-size: 11px;
+  font-size: 10.5px;
   color: #94a3b8;
 }
 
@@ -118,7 +129,7 @@
 }
 
 .filter-pill {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: #94a3b8;
   padding: 6px 14px;
@@ -144,7 +155,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 6px;
   padding: 6px 12px;
@@ -177,7 +188,7 @@
 }
 
 .threat-item-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
   padding: 14px 16px;
@@ -265,7 +276,7 @@
   font-family: monospace;
   font-size: 11px;
   color: #94a3b8;
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   padding: 4px 8px;
   border-radius: 4px;
   margin-bottom: 8px;
@@ -290,7 +301,7 @@
 
 /* Detail Pane */
 .detail-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 22px;
@@ -357,7 +368,7 @@
 }
 
 .target-code-box {
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   padding: 10px 12px;
   border-radius: 6px;
@@ -386,7 +397,7 @@
 }
 
 .ioc-pill {
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: #94a3b8;
   padding: 4px 10px;
@@ -432,7 +443,7 @@
 }
 
 .target-code-box {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(239, 68, 68, 0.25);
   color: #ef4444;
   font-family: "JetBrains Mono", monospace;

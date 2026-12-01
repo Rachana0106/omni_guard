@@ -1,5 +1,6 @@
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, List
 
@@ -8,7 +9,25 @@ from pwdlib import PasswordHash
 
 password_hash = PasswordHash.recommended()
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET") or os.getenv("SECRET_KEY", "omni-guard-super-secure-session-key-32b")
+_INSECURE_DEFAULT_SECRETS = {
+    "",
+    "omni-guard-super-secure-session-key-32b",
+    "omni-guard-super-secure-production-ready-key-32b",
+    "omni-guard-jwt-token-signing-secret-key-32b",
+}
+
+_ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+_RAW_JWT_SECRET = (os.getenv("JWT_SECRET") or os.getenv("SECRET_KEY") or "").strip()
+
+if _ENVIRONMENT == "production":
+    if _RAW_JWT_SECRET in _INSECURE_DEFAULT_SECRETS or len(_RAW_JWT_SECRET) < 32:
+        raise RuntimeError(
+            "[OMNI-GUARD SECURITY FATAL] A strong, non-default JWT_SECRET or SECRET_KEY "
+            "(minimum 32 characters) must be configured when ENVIRONMENT=production."
+        )
+    JWT_SECRET_KEY = _RAW_JWT_SECRET
+else:
+    JWT_SECRET_KEY = _RAW_JWT_SECRET or "omni-guard-super-secure-session-key-32b"
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))  # 24 hours
 
@@ -94,6 +113,7 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
     to_encode.update({
         "exp": expire,
         "iat": now,
+        "jti": str(uuid.uuid4()),
     })
     encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
     return encoded_jwt

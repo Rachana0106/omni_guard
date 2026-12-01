@@ -3,17 +3,13 @@ import {
   ShieldCheck,
   ShieldAlert,
   Server,
-  Radio,
-  Lock,
   RefreshCw,
-  AlertTriangle,
   CheckCircle2,
   Power,
-  Info,
   Clock,
-  ExternalLink,
 } from "lucide-react";
 import PasswordVerificationModal from "./PasswordVerificationModal";
+import { API_BASE } from "../services/api";
 
 // Helper for status badge styling
 function getStatusBadge(status) {
@@ -110,7 +106,7 @@ export function SystemProtectionCard({ onStatusUpdate }) {
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/protection/status");
+      const res = await fetch(`${API_BASE}/api/protection/status`);
       if (res.ok) {
         const json = await res.json();
         setData(json.data);
@@ -125,7 +121,7 @@ export function SystemProtectionCard({ onStatusUpdate }) {
   };
 
   useEffect(() => {
-    fetchStatus();
+    Promise.resolve().then(fetchStatus);
     const interval = setInterval(fetchStatus, 8000);
     return () => clearInterval(interval);
   }, []);
@@ -142,7 +138,7 @@ export function SystemProtectionCard({ onStatusUpdate }) {
     setModalError(null);
 
     try {
-      const res = await fetch("http://localhost:8000/api/protection/action", {
+      const res = await fetch(`${API_BASE}/api/protection/action`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -184,14 +180,14 @@ export function SystemProtectionCard({ onStatusUpdate }) {
   return (
     <div
       style={{
-        backgroundColor: "#17191f",
-        border: "1px solid #292c33",
+        backgroundColor: "var(--bg-card)",
+        border: "1px solid var(--border)",
         borderRadius: "12px",
         padding: "20px",
         display: "flex",
         flexDirection: "column",
         justifyContent: "space-between",
-        boxShadow: "0 4px 20px rgba(0,0,0,0.25)",
+        boxShadow: "0 4px 20px rgba(0,0,0,0.08)",
         position: "relative",
       }}
     >
@@ -283,7 +279,7 @@ export function SystemProtectionCard({ onStatusUpdate }) {
         {/* Feature Specific Telemetry */}
         <div
           style={{
-            backgroundColor: "#0f1115",
+            backgroundColor: "var(--bg-surface-deep)",
             borderRadius: "8px",
             padding: "10px 12px",
             fontSize: "11.5px",
@@ -422,7 +418,7 @@ export function NetworkProxyCard({ onStatusUpdate }) {
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/proxy/status");
+      const res = await fetch(`${API_BASE}/api/proxy/status`);
       if (res.ok) {
         const json = await res.json();
         setData(json.data);
@@ -437,7 +433,7 @@ export function NetworkProxyCard({ onStatusUpdate }) {
   };
 
   useEffect(() => {
-    fetchStatus();
+    Promise.resolve().then(fetchStatus);
     const interval = setInterval(fetchStatus, 8000);
     return () => clearInterval(interval);
   }, []);
@@ -454,7 +450,7 @@ export function NetworkProxyCard({ onStatusUpdate }) {
     setModalError(null);
 
     try {
-      const res = await fetch("http://localhost:8000/api/proxy/action", {
+      const res = await fetch(`${API_BASE}/api/proxy/action`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -495,14 +491,14 @@ export function NetworkProxyCard({ onStatusUpdate }) {
   return (
     <div
       style={{
-        backgroundColor: "#17191f",
-        border: "1px solid #292c33",
+        backgroundColor: "var(--bg-card)",
+        border: "1px solid var(--border)",
         borderRadius: "12px",
         padding: "20px",
         display: "flex",
         flexDirection: "column",
         justifyContent: "space-between",
-        boxShadow: "0 4px 20px rgba(0,0,0,0.25)",
+        boxShadow: "0 4px 20px rgba(0,0,0,0.08)",
         position: "relative",
       }}
     >
@@ -593,7 +589,7 @@ export function NetworkProxyCard({ onStatusUpdate }) {
         {/* Configuration Metrics */}
         <div
           style={{
-            backgroundColor: "#0f1115",
+            backgroundColor: "var(--bg-surface-deep)",
             borderRadius: "8px",
             padding: "10px 12px",
             fontSize: "11.5px",

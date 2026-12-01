@@ -1,336 +1,636 @@
+"""
+OMNI-GUARD Windows Endpoint Monitoring Agent
+Independent, lightweight, single-instance Windows endpoint agent that monitors configured
+folders recursively using watchdog, performs read-only local analysis, queues events during
+temporary network interruptions, sends authenticated heartbeats, and reports security events.
+"""
+
+import os
 import sys
 import json
-import os
+import time
+import signal
 import socket
-import threading
-import subprocess
+import platform
+import argparse
+import queue
+import logging
+import secrets
+import mimetypes
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from typing import Any, Dict, List, Optional
+
+import psutil
 import requests
 
-# Flexible Qt GUI Import (PyQt5 / PyQt6 compatible without crashing)
-try:
-    from PyQt6.QtWidgets import QApplication, QInputDialog
-    from PyQt6.QtCore import QObject, pyqtSignal, Qt
-except ImportError:
-    try:
-        from PyQt5.QtWidgets import QApplication, QInputDialog
-        from PyQt5.QtCore import QObject, pyqtSignal, Qt
-    except ImportError:
-        print("[!] Error: PyQt not found. Run: pip install PyQt5")
-        sys.exit(1)
+from monitor import FolderMonitor, wait_for_file_stability, is_excluded_path, is_reparse_or_symlink
+from analyzer import analyze_local_file, check_defender_available
 
-from security.rules import RuleEngine
-from monitoring.files import start_file_monitor
-from notifications.windows import notify_user
-from avatar.controller import OmniAvatarHUD
+AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(AGENT_DIR, "config", "agent_config.json")
+LEGACY_CONFIG_PATH = os.path.join(AGENT_DIR, "config", "settings.json")
+LOG_PATH = os.path.join(AGENT_DIR, "logs", "agent.log")
+PID_PATH = os.path.join(AGENT_DIR, "logs", "agent.pid")
+PENDING_QUEUE_PATH = os.path.join(AGENT_DIR, "logs", "pending_events.json")
+KNOWN_FILES_PATH = os.path.join(AGENT_DIR, "logs", "known_files.json")
+AGENT_VERSION = "2.4.0"
+MAX_PENDING_EVENTS = 500
 
-class AgentSignals(QObject):
-    alert_signal = pyqtSignal(str, str, str)
 
-lock_socket = None
+def _setup_logger() -> logging.Logger:
+    os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    logger = logging.getLogger("omni-agent")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+        fh = RotatingFileHandler(LOG_PATH, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        fh.setFormatter(fmt)
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        logger.addHandler(fh)
+        logger.addHandler(sh)
+    return logger
 
-# =========================================================
-# HARDWARE MUTEX & PROCESS DEDUPLICATION
-# =========================================================
-def enforce_single_instance():
-    """Kills any previous hung agent instances so port 47823 is always free."""
-    global lock_socket
-    current_pid = os.getpid()
 
-    try:
-        import psutil
-        for p in psutil.process_iter(['pid', 'name', 'cmdline']):
-            try:
-                if p.info['pid'] == current_pid:
-                    continue
-                cmdline = p.info.get('cmdline') or []
-                if any("agent.py" in str(arg) for arg in cmdline):
-                    p.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-    except Exception:
-        pass
+logger = _setup_logger()
 
-    lock_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        lock_socket.bind(("127.0.0.1", 47823))
-    except socket.error:
-        print("[OMNI-AGENT] Sentinel instance already active.")
-        sys.exit(0)
 
-# =========================================================
-# 100% CRASH-PROOF SPEECH ENGINE (WINDOWS NATIVE SAPI)
-# =========================================================
-def jarvis_speak(text: str):
-    """Speaks aloud via Windows SAPI COM. Never freezes GUI."""
-    if not text:
-        return
-    try:
-        clean = text.replace("'", " ").replace('"', " ").replace("\n", " ").strip()
-        ps_cmd = f"(New-Object -ComObject SAPI.SpVoice).Speak('{clean}')"
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=12
-        )
-    except Exception as e:
-        print(f"[Speech Notice]: {e}")
-
-def speak_async(text: str):
-    threading.Thread(target=jarvis_speak, args=(text,), daemon=True).start()
-
-# =========================================================
-# AI BRAIN (ONLINE GROQ -> OFFLINE OLLAMA)
-# =========================================================
-CONVERSATION_HISTORY = []
-
-def ask_omni_brain(user_query: str, active_user: str = "Operator") -> str:
-    global CONVERSATION_HISTORY
-    CONVERSATION_HISTORY.append({"role": "user", "content": user_query})
-
-    # 1. FastAPI Backend Cloud Gateway
-    try:
-        res = requests.post(
-            "http://localhost:8000/api/chat",
-            json={
-                "message": user_query,
-                "history": CONVERSATION_HISTORY[-6:],
-                "page_context": f"Desktop Avatar for {active_user}"
-            },
-            timeout=5
-        )
-        if res.ok:
-            data = res.json()
-            reply = data.get("reply") or data.get("response") or "Telemetry verified. System is secure."
-            CONVERSATION_HISTORY.append({"role": "assistant", "content": reply})
-            return reply
-    except Exception:
-        pass
-
-    # 2. Local Ollama Offline Fallback (No Internet)
-    try:
-        ollama_res = requests.post(
-            "http://localhost:11434/api/generate",
-            json={
-                "model": "llama3.2:3b",
-                "prompt": f"You are OMNI-GUARD Sentinel. Answer concisely in 1 sentence: {user_query}",
-                "stream": False
-            },
-            timeout=6
-        )
-        if ollama_res.ok:
-            reply = ollama_res.json().get("response", "Offline defense active.")
-            CONVERSATION_HISTORY.append({"role": "assistant", "content": reply})
-            return reply
-    except Exception:
-        pass
-
-    # 3. Safe Default Response
-    fallback = "OMNI-GUARD systems are optimal. Real-time file sentinels and endpoint monitors are defending your machine."
-    CONVERSATION_HISTORY.append({"role": "assistant", "content": fallback})
-    return fallback
-
-# =========================================================
-# HARDWARE MICROPHONE INPUT STREAM
-# =========================================================
-is_listening_active = False
-
-def start_voice_interaction(active_user: str, signals: AgentSignals):
-    global is_listening_active
-    if is_listening_active:
-        return
-    is_listening_active = True
-
-    def _listen_worker():
-        global is_listening_active
-        mic_success = False
-        user_spoken_query = ""
-        mic_err = None
-
+def discover_windows_folders() -> List[str]:
+    """Discovers existing Downloads, Desktop, and Documents folders (excluding localized Dokumen)."""
+    candidates: List[str] = []
+    home = os.path.expanduser("~")
+    if platform.system() == "Windows":
         try:
-            import speech_recognition as sr
-            recognizer = sr.Recognizer()
-            recognizer.energy_threshold = 200
-            recognizer.dynamic_energy_threshold = True
-
-            signals.alert_signal.emit(
-                "🔴 LISTENING...",
-                "Microphone open!\nSpeak your question or command clearly now...",
-                "Low"
-            )
-
-            with sr.Microphone() as source:
-                recognizer.adjust_for_ambient_noise(source, duration=0.4)
-                audio = recognizer.listen(source, timeout=6, phrase_time_limit=8)
-                signals.alert_signal.emit(
-                    "🟡 THINKING...",
-                    "Decoding speech and analyzing query...",
-                    "Low"
-                )
-                user_spoken_query = recognizer.recognize_google(audio)
-                mic_success = True
-
-        except ImportError:
-            mic_err = "PyAudio not installed in terminal. Run 'pip install pyaudio'."
-        except Exception as e:
-            mic_err = str(e)
-            print(f"[Mic Capture Error]: {e}")
-
-        if mic_success and user_spoken_query.strip():
-            query_clean = user_spoken_query.strip()
-            signals.alert_signal.emit(
-                "🟡 PROCESSING...",
-                f"\"{query_clean}\"\nConsulting OMNI Core...",
-                "Low"
-            )
-            response = ask_omni_brain(query_clean, active_user)
-            signals.alert_signal.emit("🟢 OMNI SENTINEL", response, "Low")
-            speak_async(response)
-        else:
-            msg = f"{mic_err}\n\n👉 Right-click avatar to type query directly." if mic_err else "No voice captured. Click again to speak or Right-click to type."
-            signals.alert_signal.emit("⚪ VOICE IDLE", msg, "Low")
-            if mic_err and "PyAudio" in mic_err:
-                speak_async("PyAudio is missing. You can right-click my icon to type your question.")
-
-        is_listening_active = False
-
-    threading.Thread(target=_listen_worker, daemon=True).start()
-
-# =========================================================
-# CONFIGURATION & VECTOR ROUTING
-# =========================================================
-def load_config() -> dict:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    config_path = os.path.join(base_dir, "config", "settings.json")
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                for val_name in ("{374DE290-123F-4565-9164-39C4925E467B}", "Desktop", "Personal"):
+                    try:
+                        raw_val, _ = winreg.QueryValueEx(key, val_name)
+                        expanded = os.path.abspath(os.path.expandvars(raw_val))
+                        if os.path.basename(expanded).lower() == "dokumen":
+                            continue
+                        if os.path.isdir(expanded) and expanded not in candidates:
+                            candidates.append(expanded)
+                    except OSError:
+                        pass
         except Exception:
             pass
-    return {}
+    for name in ("Downloads", "Desktop", "Documents"):
+        for candidate in (
+            os.path.join(home, name),
+            os.path.join(home, "OneDrive", name),
+        ):
+            if os.path.isdir(candidate) and candidate not in candidates:
+                candidates.append(candidate)
+    return candidates or [os.path.join(home, "Downloads")]
 
-def classify_artifact_vector(filename: str) -> dict:
-    fn = filename.lower()
-    if fn.endswith(('.wav', '.mp3', '.m4a', '.ogg', '.aac', '.flac', '.wma')):
-        return {
-            "vector": "Voice Protection",
-            "guidance": "Inbound audio recording intercepted. Inspect in Voice Protection for synthetic cadence."
-        }
-    elif fn.endswith(('.url', '.html', '.htm', '.webloc', '.lnk')):
-        return {
-            "vector": "Web Protection",
-            "guidance": "Inbound internet destination shortcut detected. Inspect in Web Protection before opening."
-        }
-    else:
-        return {
-            "vector": "File Protection",
-            "guidance": f"New artifact '{filename}' detected on disk. Verify Shannon entropy in File Protection."
-        }
 
-# =========================================================
-# MAIN SENTINEL INITIALIZATION
-# =========================================================
-def main():
-    enforce_single_instance()
-
-    app = QApplication(sys.argv)
-    
-    config = load_config()
-    active_user = "Operator"
-    if "--login" in sys.argv:
-        idx = sys.argv.index("--login")
-        if idx + 1 < len(sys.argv):
-            active_user = sys.argv[idx + 1]
-    else:
-        active_user = config.get("user_name", "Operator")
-
-    avatar_path = config.get("avatar_path", "")
-    rules = RuleEngine()
-
-    avatar = OmniAvatarHUD(user_name=active_user, avatar_image_path=avatar_path)
-    avatar.show()
-
-    # Thread-Safe Qt Signal Bridge
-    signals = AgentSignals()
-    signals.alert_signal.connect(avatar.pop_alert)
-
-    # 100% Crash-Proof Type Prompt
-    def prompt_text_query():
+def load_config() -> Dict[str, Any]:
+    """Loads agent configuration from agent_config.json, migrating legacy agent keys if needed."""
+    defaults: Dict[str, Any] = {
+        "backend_url": os.getenv("OMNI_BACKEND_URL", "http://127.0.0.1:8000"),
+        "agent_id": None,
+        "agent_token": os.getenv("OMNI_AGENT_TOKEN") or None,
+        "monitored_folders": discover_windows_folders(),
+        "exclusions": [".tmp", ".crdownload", ".part", "node_modules", ".git"],
+        "paused": False,
+        "enable_defender": True,
+        "heartbeat_interval": int(os.getenv("OMNI_HEARTBEAT_INTERVAL", "15")),
+    }
+    if os.path.isfile(CONFIG_PATH):
         try:
-            query, ok = QInputDialog.getText(
-                None,
-                "OMNI Sentinel Input",
-                f"Ask OMNI Sentinel ({active_user}):"
-            )
-            if ok and query and query.strip():
-                clean_query = query.strip()
-                signals.alert_signal.emit("🟡 THINKING...", f"Processing: \"{clean_query}\"", "Low")
-                
-                def _worker():
-                    reply = ask_omni_brain(clean_query, active_user)
-                    signals.alert_signal.emit("🟢 OMNI SENTINEL", reply, "Low")
-                    speak_async(reply)
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
+        except Exception as exc:
+            logger.warning("Failed to parse %s: %s", CONFIG_PATH, exc)
+    elif os.path.isfile(LEGACY_CONFIG_PATH):
+        try:
+            with open(LEGACY_CONFIG_PATH, "r", encoding="utf-8") as fh:
+                legacy = json.load(fh)
+                if isinstance(legacy, dict) and legacy.get("agent_token"):
+                    for k in ("backend_url", "agent_id", "agent_token", "monitored_folders", "exclusions", "paused", "enable_defender"):
+                        if k in legacy:
+                            defaults[k] = legacy[k]
+        except Exception:
+            pass
+    return defaults
 
-                threading.Thread(target=_worker, daemon=True).start()
-        except Exception as err:
-            print(f"[Dialog Error]: {err}")
 
-    # Mouse Click Handler
-    if hasattr(avatar, "mousePressEvent"):
-        orig_press = avatar.mousePressEvent
-        def wrapped_press(event):
-            try:
-                orig_press(event)
-            except Exception:
-                pass
-            btn = event.button()
-            is_right = (btn == 2) or (hasattr(Qt, 'MouseButton') and btn == Qt.MouseButton.RightButton)
-            if is_right:
-                prompt_text_query()
-            else:
-                start_voice_interaction(active_user, signals)
-        avatar.mousePressEvent = wrapped_press
+def save_config(cfg: Dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp_path = f"{CONFIG_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    os.replace(tmp_path, CONFIG_PATH)
 
-    # Login Greeting Toast & Audio
-    signals.alert_signal.emit(
-        f"HELLO {active_user.upper()}!", 
-        "OMNI-GUARD is online and monitoring.\n\n👉 Left-click avatar to speak\n👉 Right-click avatar to type", 
-        "Low"
+
+def _load_pending_events() -> List[Dict[str, Any]]:
+    if not os.path.isfile(PENDING_QUEUE_PATH):
+        return []
+    try:
+        with open(PENDING_QUEUE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_pending_events(items: List[Dict[str, Any]]) -> None:
+    os.makedirs(os.path.dirname(PENDING_QUEUE_PATH), exist_ok=True)
+    capped = items[-MAX_PENDING_EVENTS:]
+    tmp_path = f"{PENDING_QUEUE_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(capped, fh)
+    os.replace(tmp_path, PENDING_QUEUE_PATH)
+
+
+def enroll_agent(backend_url: str, user_jwt: str, folders: Optional[List[str]] = None) -> Dict[str, Any]:
+    cfg = load_config()
+    target_folders = folders or cfg.get("monitored_folders") or discover_windows_folders()
+    resp = requests.post(
+        f"{backend_url.rstrip('/')}/api/agent/enroll",
+        headers={"Authorization": f"Bearer {user_jwt.strip()}"},
+        json={
+            "hostname": socket.gethostname(),
+            "os_info": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "agent_version": AGENT_VERSION,
+            "monitored_folders": target_folders,
+        },
+        timeout=10,
     )
-    speak_async(f"Login verified. Welcome back, {active_user}. OMNI-GUARD Sentinel is online.")
+    resp.raise_for_status()
+    data = resp.json()
+    cfg["backend_url"] = backend_url.rstrip("/")
+    cfg["agent_id"] = data["agent_id"]
+    cfg["agent_token"] = data["agent_token"]
+    cfg["monitored_folders"] = data.get("monitored_folders", target_folders)
+    cfg["paused"] = data.get("status") == "paused"
+    save_config(cfg)
+    logger.info("Enrolled device %s (%s) successfully.", cfg["agent_id"], socket.gethostname())
+    return cfg
 
-    # Background File Observer
-    def handle_new_file(file_path: str):
-        filename = os.path.basename(file_path)
-        if filename.startswith(".") or filename.endswith(('.tmp', '.crdownload', '.part')):
+
+def send_with_backoff(
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    max_retries: int = 3,
+) -> Optional[requests.Response]:
+    delay = 1.0
+    for attempt in range(max_retries):
+        try:
+            resp = requests.request(method, url, headers=headers, json=payload, timeout=10)
+            if resp.status_code < 500:
+                return resp
+        except requests.RequestException:
+            pass
+        if attempt < max_retries - 1:
+            time.sleep(delay)
+            delay = min(delay * 2.0, 16.0)
+    return None
+
+
+def _is_another_agent_running() -> Optional[int]:
+    """Returns PID of another active agent.py instance if one is already running."""
+    current_pid = os.getpid()
+    if os.path.isfile(PID_PATH):
+        try:
+            with open(PID_PATH, "r", encoding="utf-8") as fh:
+                old_pid = int(fh.read().strip())
+            if old_pid != current_pid and psutil.pid_exists(old_pid):
+                proc = psutil.Process(old_pid)
+                cmdline = " ".join(str(a) for a in (proc.cmdline() or []))
+                if "agent.py" in cmdline:
+                    return old_pid
+        except Exception:
+            pass
+    return None
+
+
+def _write_pid() -> None:
+    os.makedirs(os.path.dirname(PID_PATH), exist_ok=True)
+    with open(PID_PATH, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+
+
+def _remove_pid() -> None:
+    try:
+        if os.path.isfile(PID_PATH):
+            os.remove(PID_PATH)
+    except OSError:
+        pass
+
+
+def stop_running_agent() -> bool:
+    """Stops any running omni-agent process cleanly via PID file or cmdline scan."""
+    stopped = False
+    current_pid = os.getpid()
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            if p.info["pid"] == current_pid:
+                continue
+            cmdline = " ".join(str(a) for a in (p.info.get("cmdline") or []))
+            if "agent.py" in cmdline and "--stop" not in cmdline and "--status" not in cmdline:
+                p.terminate()
+                p.wait(timeout=3.0)
+                stopped = True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.TimeoutExpired):
+            continue
+    _remove_pid()
+    return stopped
+
+
+def _load_known_files() -> Dict[str, List[float]]:
+    if not os.path.isfile(KNOWN_FILES_PATH):
+        return {}
+    try:
+        with open(KNOWN_FILES_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_known_files(known: Dict[str, List[float]]) -> None:
+    os.makedirs(os.path.dirname(KNOWN_FILES_PATH), exist_ok=True)
+    tmp_path = KNOWN_FILES_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(known, fh)
+    os.replace(tmp_path, KNOWN_FILES_PATH)
+
+
+def _snapshot_and_reconcile_folders(
+    active_folders: List[str],
+    exclusions: List[str],
+    event_queue: queue.Queue,
+) -> Dict[str, List[float]]:
+    """
+    On first run, snapshots existing files without re-scanning old files.
+    On subsequent restarts, queues only newly added or modified files missed while stopped.
+    """
+    is_first_run = not os.path.isfile(KNOWN_FILES_PATH)
+    known = _load_known_files()
+    current: Dict[str, List[float]] = {}
+    missed_count = 0
+
+    for folder in active_folders:
+        if not os.path.isdir(folder):
+            continue
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if not is_excluded_path(os.path.join(root, d), exclusions)]
+            for fname in files:
+                fpath = os.path.abspath(os.path.join(root, fname))
+                if is_excluded_path(fpath, exclusions) or is_reparse_or_symlink(fpath):
+                    continue
+                try:
+                    st = os.stat(fpath)
+                    sig = [float(st.st_size), float(round(st.st_mtime, 2))]
+                    current[fpath] = sig
+                    if not is_first_run:
+                        prev = known.get(fpath)
+                        if prev is None:
+                            event_queue.put_nowait(("file_created", fpath))
+                            missed_count += 1
+                        elif prev != sig:
+                            event_queue.put_nowait(("file_modified", fpath))
+                            missed_count += 1
+                except (OSError, queue.Full):
+                    continue
+
+    _save_known_files(current)
+    if is_first_run:
+        logger.info("Indexed %d existing file(s) across monitored folders (baseline snapshot).", len(current))
+    elif missed_count > 0:
+        logger.info("Reconciled %d new/modified file(s) created while agent was offline.", missed_count)
+    return current
+
+
+def run_agent(override_folders: Optional[List[str]] = None) -> None:
+    cfg = load_config()
+    if not cfg.get("agent_token"):
+        logger.error("Agent not enrolled. Run: python agent.py --enroll --token <YOUR_JWT>")
+        sys.exit(1)
+
+    existing_pid = _is_another_agent_running()
+    if existing_pid:
+        logger.info("Another OMNI-GUARD agent instance (PID %s) is already running. Exiting duplicate.", existing_pid)
+        return
+
+    backend_url = cfg.get("backend_url", "http://127.0.0.1:8000").rstrip("/")
+    headers = {"X-Agent-Key": cfg["agent_token"]}
+    folders = override_folders or cfg.get("monitored_folders") or discover_windows_folders()
+    exclusions = cfg.get("exclusions") or []
+    hb_interval = max(5, int(cfg.get("heartbeat_interval", 15)))
+    defender_ok = check_defender_available() is not None
+
+    running = True
+    paused = bool(cfg.get("paused", False))
+    connected = False
+    last_event_at: Optional[str] = None
+    last_scan_at: Optional[str] = None
+    last_error: Optional[str] = None
+    pending_events = _load_pending_events()
+
+    def _handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    monitor = FolderMonitor(
+        folders=folders,
+        exclusions=exclusions,
+        paused_flag=lambda: paused,
+    )
+    active_folders = monitor.start()
+    known_files = _snapshot_and_reconcile_folders(active_folders, exclusions, monitor.event_queue)
+    _write_pid()
+    logger.info("Agent %s started (Agent ID: %s, PID: %s)", AGENT_VERSION, cfg.get("agent_id"), os.getpid())
+    logger.info("Monitoring state: %s (%d/%d folders active)", monitor.get_monitoring_state(), len(active_folders), len(monitor.folders))
+    if monitor.skipped_folders:
+        logger.warning("Unavailable folders: %s", monitor.skipped_folders)
+
+    proc = psutil.Process(os.getpid())
+    proc.cpu_percent(interval=None)
+    last_hb = 0.0
+    last_refresh = time.monotonic()
+    reconnect_backoff = 5.0
+    next_hb_delay = 0.0
+
+    def _flush_pending() -> None:
+        nonlocal pending_events
+        if not pending_events:
             return
-
-        vector_info = classify_artifact_vector(filename)
-        vector_name = vector_info["vector"]
-        guidance = vector_info["guidance"]
-
-        rule_eval = rules.evaluate_file(file_path)
-        risk = rule_eval.get("risk", "Medium" if rule_eval.get("flagged") else "Low")
-
-        signals.alert_signal.emit(
-            f"Inbound Stream Alert: {vector_name}",
-            f"{guidance}\n\nFile: {filename}\nAction: Submit to {vector_name}",
-            risk
-        )
-        notify_user(f"OMNI-GUARD: Check in {vector_name}", f"{filename}: {guidance[:120]}")
-        speak_async(f"Inbound {vector_name} alert. File received: {filename}.")
-
-    watch_dir = config.get("watch_directory", os.path.expanduser("~/Downloads"))
-    observer = start_file_monitor(watch_dir, handle_new_file)
+        remaining: List[Dict[str, Any]] = []
+        for idx, ev_payload in enumerate(pending_events):
+            resp = send_with_backoff("POST", f"{backend_url}/api/agent/events", headers, ev_payload, max_retries=1)
+            if resp is not None and resp.status_code == 200:
+                continue
+            remaining = pending_events[idx:]
+            break
+        if len(remaining) != len(pending_events):
+            logger.info("Flushed %d queued endpoint event(s) to backend.", len(pending_events) - len(remaining))
+            pending_events = remaining
+            _save_pending_events(pending_events)
 
     try:
-        sys.exit(app.exec())
-    except AttributeError:
-        sys.exit(app.exec_())
+        while running:
+            now = time.monotonic()
+            if now - last_refresh >= 30.0:
+                last_refresh = now
+                monitor.refresh_watchers()
+
+            if now - last_hb >= next_hb_delay:
+                last_hb = now
+                mon_state = monitor.get_monitoring_state()
+                hb_payload = {
+                    "agent_id": cfg.get("agent_id"),
+                    "hostname": socket.gethostname(),
+                    "os_info": f"{platform.system()} {platform.release()} ({platform.machine()})",
+                    "agent_version": AGENT_VERSION,
+                    "cpu_percent": round(proc.cpu_percent(interval=None), 2),
+                    "memory_mb": round(proc.memory_info().rss / (1024 * 1024), 2),
+                    "defender_available": defender_ok,
+                    "status": "paused" if paused else ("error" if mon_state == "Error" else "active"),
+                    "monitoring_status": mon_state,
+                    "configured_folder_count": len(monitor.folders),
+                    "active_folder_count": len(monitor.active_folders),
+                    "active_folders": monitor.active_folders,
+                    "skipped_folders": monitor.skipped_folders,
+                    "last_event_at": last_event_at,
+                    "last_scan_at": last_scan_at,
+                    "last_error": last_error,
+                }
+                hb_resp = send_with_backoff("POST", f"{backend_url}/api/agent/heartbeat", headers, hb_payload, max_retries=2)
+                if hb_resp is not None and hb_resp.status_code == 200:
+                    was_disconnected = not connected
+                    if was_disconnected:
+                        logger.info("Connected to OMNI-GUARD backend at %s", backend_url)
+                        connected = True
+                        monitor.refresh_watchers()
+                    reconnect_backoff = 5.0
+                    next_hb_delay = float(hb_interval)
+                    last_error = None
+                    _flush_pending()
+                    hb_data = hb_resp.json()
+                    new_paused = hb_data.get("agent_status") == "paused"
+                    if new_paused != paused:
+                        paused = new_paused
+                        cfg["paused"] = paused
+                        save_config(cfg)
+                        logger.info("Monitoring state updated from backend: %s", "paused" if paused else "active")
+                    remote_folders = hb_data.get("monitored_folders") or folders
+                    remote_excl = hb_data.get("exclusions") or exclusions
+                    if not override_folders and (remote_folders != folders or remote_excl != exclusions):
+                        folders = remote_folders
+                        exclusions = remote_excl
+                        active_folders = monitor.reconfigure(folders, exclusions)
+                        known_files = _snapshot_and_reconcile_folders(active_folders, exclusions, monitor.event_queue)
+                        cfg["monitored_folders"] = folders
+                        cfg["exclusions"] = exclusions
+                        save_config(cfg)
+                        logger.info("Reconfigured monitored folders (%d/%d active)", len(active_folders), len(monitor.folders))
+                elif hb_resp is not None:
+                    connected = False
+                    last_error = f"Heartbeat rejected (HTTP {hb_resp.status_code})"
+                    logger.warning("%s: %s", last_error, hb_resp.text[:160])
+                    next_hb_delay = reconnect_backoff
+                    reconnect_backoff = min(reconnect_backoff * 2.0, 60.0)
+                else:
+                    last_error = f"Backend unreachable at {backend_url}"
+                    if connected:
+                        logger.warning("Lost connection to backend at %s; retrying with backoff (%.0fs).", backend_url, reconnect_backoff)
+                    else:
+                        logger.warning("Backend unreachable at %s; retrying in %.0fs.", backend_url, reconnect_backoff)
+                    connected = False
+                    next_hb_delay = reconnect_backoff
+                    reconnect_backoff = min(reconnect_backoff * 2.0, 60.0)
+
+            try:
+                event_type, file_path = monitor.event_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            logger.info("Detected %s: %s", event_type, file_path)
+            event_id = f"EVT-{int(time.time())}-{secrets.token_hex(3).upper()}"
+            if event_type == "file_deleted":
+                known_files.pop(os.path.abspath(file_path), None)
+                _save_known_files(known_files)
+                analysis: Dict[str, Any] = {
+                    "event_id": event_id,
+                    "agent_id": cfg.get("agent_id"),
+                    "event_type": "file_deleted",
+                    "file_name": os.path.basename(file_path),
+                    "file_path": file_path,
+                    "source_path": file_path,
+                    "file_size": 0,
+                    "file_type": "Deleted File",
+                    "sha256": None,
+                    "md5": None,
+                    "status": "completed",
+                    "risk_score": 0,
+                    "risk_level": "CLEAN",
+                    "verdict": "FILE DELETED",
+                    "threat_title": f"File Deleted: {os.path.basename(file_path)}",
+                    "ai_summary": f"File '{os.path.basename(file_path)}' was deleted from monitored directory.",
+                    "recommendation": "Verify deletion was expected if file belonged to sensitive data.",
+                    "findings": {"event": "file_deleted", "path": file_path, "detection_reason": "Filesystem delete event"},
+                    "quarantined": False,
+                }
+            elif event_type == "suspicious_burst":
+                analysis = {
+                    "event_id": event_id,
+                    "agent_id": cfg.get("agent_id"),
+                    "event_type": "suspicious_burst",
+                    "file_name": os.path.basename(file_path),
+                    "file_path": file_path,
+                    "source_path": file_path,
+                    "file_size": 0,
+                    "file_type": "Filesystem Activity Burst",
+                    "sha256": None,
+                    "md5": None,
+                    "status": "completed",
+                    "risk_score": 78,
+                    "risk_level": "HIGH",
+                    "verdict": "SUSPICIOUS RAPID FILE ACTIVITY",
+                    "threat_title": "Behavior.Filesystem.RapidBurst",
+                    "ai_summary": "Rapid unusual sequence of filesystem modifications detected in monitored directory.",
+                    "recommendation": "Inspect recent processes modifying files in this folder.",
+                    "findings": {"event": "suspicious_burst", "sample_path": file_path, "detection_reason": "Rapid burst of filesystem changes"},
+                    "quarantined": False,
+                }
+            else:
+                if not wait_for_file_stability(file_path):
+                    logger.info("Skipped unstable or locked file: %s", file_path)
+                    continue
+
+                abs_path = os.path.abspath(file_path)
+                try:
+                    st = os.stat(abs_path)
+                    file_size_now = int(st.st_size)
+                    known_files[abs_path] = [float(st.st_size), float(round(st.st_mtime, 2))]
+                    _save_known_files(known_files)
+                except OSError:
+                    file_size_now = 0
+
+                mime_now, _ = mimetypes.guess_type(abs_path)
+                _, ext_now = os.path.splitext(abs_path.lower())
+                scanning_payload: Dict[str, Any] = {
+                    "event_id": event_id,
+                    "agent_id": cfg.get("agent_id"),
+                    "event_type": event_type,
+                    "file_name": os.path.basename(abs_path),
+                    "file_path": abs_path,
+                    "source_path": abs_path,
+                    "file_size": file_size_now,
+                    "file_type": mime_now or ext_now or "unknown",
+                    "sha256": None,
+                    "md5": None,
+                    "status": "scanning",
+                    "risk_score": 0,
+                    "risk_level": "PENDING",
+                    "verdict": "SCANNING",
+                    "threat_title": f"Scanning: {os.path.basename(abs_path)}",
+                    "ai_summary": f"File stability verified ({file_size_now} bytes). Running static & Defender checks...",
+                    "recommendation": "Scan in progress. Wait for completion before opening.",
+                    "findings": {"event": event_type, "detection_reason": "New/modified file detected; scan in progress"},
+                }
+                send_with_backoff("POST", f"{backend_url}/api/agent/events", headers, scanning_payload, max_retries=1)
+
+                analysis = analyze_local_file(abs_path, enable_defender=bool(cfg.get("enable_defender", True)))
+                analysis["event_id"] = event_id
+                analysis["agent_id"] = cfg.get("agent_id")
+                analysis["event_type"] = event_type
+                analysis["file_path"] = abs_path
+                last_scan_at = datetime.now(timezone.utc).isoformat()
+
+            last_event_at = datetime.now(timezone.utc).isoformat()
+            ev_resp = send_with_backoff("POST", f"{backend_url}/api/agent/events", headers, analysis, max_retries=2)
+            if ev_resp is not None and ev_resp.status_code == 200:
+                logger.info("Reported %s (%s) -> %s (%s/100)", analysis["file_name"], event_type, analysis["verdict"], analysis["risk_score"])
+            else:
+                pending_events.append(analysis)
+                _save_pending_events(pending_events)
+                logger.warning("Queued event %s locally for retry (queue size=%d).", analysis["file_name"], len(pending_events))
     finally:
-        observer.stop()
-        observer.join()
+        monitor.stop()
+        _remove_pid()
+        logger.info("Shutdown complete.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OMNI-GUARD Windows Endpoint Monitoring Agent")
+    parser.add_argument("--enroll", action="store_true", help="Enroll this Windows host with the OMNI-GUARD backend")
+    parser.add_argument("--token", type=str, help="Authenticated operator JWT token for enrollment")
+    parser.add_argument("--backend", type=str, default=os.getenv("OMNI_BACKEND_URL", "http://127.0.0.1:8000"), help="OMNI-GUARD backend base URL")
+    parser.add_argument("--folder", action="append", help="Explicit folder(s) to monitor")
+    parser.add_argument("--once", type=str, help="Analyze a single file and print result")
+    parser.add_argument("--status", action="store_true", help="Print local agent diagnostics")
+    parser.add_argument("--pause", action="store_true", help="Pause monitoring in local config")
+    parser.add_argument("--resume", action="store_true", help="Resume monitoring in local config")
+    parser.add_argument("--stop", action="store_true", help="Stop running local endpoint agent process")
+    parser.add_argument("--logs", type=int, nargs="?", const=50, help="Print last N lines of agent log")
+    parser.add_argument("--login", type=str, help="Optional operator label when launched from dashboard")
+    args = parser.parse_args()
+
+    if args.stop:
+        stopped = stop_running_agent()
+        print("[OMNI-AGENT] Stopped running agent." if stopped else "[OMNI-AGENT] No running agent process found.")
+        return
+
+    if args.logs is not None:
+        if os.path.isfile(LOG_PATH):
+            with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-args.logs:]
+            print("".join(lines))
+        else:
+            print("[OMNI-AGENT] No log file yet.")
+        return
+
+    if args.enroll:
+        if not args.token:
+            print("[OMNI-AGENT] --token <JWT> is required with --enroll.")
+            sys.exit(1)
+        cfg = enroll_agent(args.backend, args.token, args.folder)
+        print(f"[OMNI-AGENT] Enrolled successfully as {cfg['agent_id']}. Config saved to {CONFIG_PATH}.")
+        return
+
+    if args.pause or args.resume:
+        cfg = load_config()
+        cfg["paused"] = bool(args.pause)
+        save_config(cfg)
+        print(f"[OMNI-AGENT] Monitoring {'paused' if cfg['paused'] else 'resumed'}.")
+        return
+
+    if args.status:
+        cfg = load_config()
+        print(json.dumps({
+            "agent_id": cfg.get("agent_id"),
+            "enrolled": bool(cfg.get("agent_token")),
+            "backend_url": cfg.get("backend_url"),
+            "monitored_folders": cfg.get("monitored_folders"),
+            "exclusions": cfg.get("exclusions"),
+            "paused": cfg.get("paused", False),
+            "defender_available": check_defender_available() is not None,
+            "version": AGENT_VERSION,
+            "config_path": CONFIG_PATH,
+            "log_path": LOG_PATH,
+        }, indent=2))
+        return
+
+    if args.once:
+        res = analyze_local_file(os.path.abspath(args.once))
+        print(json.dumps(res, indent=2))
+        return
+
+    run_agent(override_folders=args.folder)
+
 
 if __name__ == "__main__":
     main()

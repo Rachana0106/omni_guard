@@ -18,6 +18,7 @@ import {
   Check,
 } from "lucide-react";
 import "./ForgotPassword.css";
+import { API_BASE } from "../services/api";
 
 export default function ForgotPassword() {
   const navigate = useNavigate();
@@ -75,7 +76,7 @@ export default function ForgotPassword() {
 
   // Strength score
   const passStrength = useMemo(() => {
-    if (!newPassword) return { score: 0, label: "None", color: "#64748b" };
+    if (!newPassword) return { score: 0, label: "None", color: "var(--text-secondary)" };
     let points = 0;
     if (passwordChecks.length) points++;
     if (newPassword.length >= 12) points++;
@@ -108,7 +109,7 @@ export default function ForgotPassword() {
     setIsLoading(true);
 
     try {
-      const res = await fetch("http://localhost:8000/auth/forgot-password", {
+      const res = await fetch(`${API_BASE}/auth/forgot-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: cleanEmail }),
@@ -127,7 +128,7 @@ export default function ForgotPassword() {
 
       setStatusMessage({
         type: "success",
-        text: `Security code dispatched to ${cleanEmail}. Check your inbox or enter it below.`,
+        text: "A 6-digit verification code has been dispatched.",
       });
       setStep(2);
       setResendCooldown(45);
@@ -138,9 +139,10 @@ export default function ForgotPassword() {
     }
   };
 
-  // Step 2: Validate Token & Move to Passphrase Setup
-  const handleVerifyToken = (e) => {
+  // Step 2: Validate Token against Backend & Move to Passphrase Setup
+  const handleVerifyToken = async (e) => {
     e.preventDefault();
+    if (isLoading) return;
     setStatusMessage(null);
 
     const cleanToken = token.trim();
@@ -152,8 +154,29 @@ export default function ForgotPassword() {
       return;
     }
 
-    // Move to step 3
-    setStep(3);
+    setIsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/auth/verify-reset-code`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          token: cleanToken,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Invalid or expired verification code.");
+      }
+      setStep(3);
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err.message || "Unable to verify code. Please try again.",
+      });
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   // Step 3: Confirm and Set New Password
@@ -181,7 +204,7 @@ export default function ForgotPassword() {
 
     try {
       const res = await fetch(
-        "http://localhost:8000/auth/reset-password-confirm",
+        `${API_BASE}/auth/reset-password-confirm`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -275,6 +298,27 @@ export default function ForgotPassword() {
                 <AlertTriangle size={16} />
               )}
               <span>{statusMessage.text}</span>
+              {statusMessage.showCreateAccount && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate(`/?tab=signup&email=${encodeURIComponent(email.trim().toLowerCase())}`)
+                  }
+                  style={{
+                    marginLeft: "auto",
+                    background: "rgba(56, 189, 248, 0.18)",
+                    border: "1px solid rgba(56, 189, 248, 0.45)",
+                    color: "#38bdf8",
+                    borderRadius: "6px",
+                    padding: "4px 10px",
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  Create Account
+                </button>
+              )}
             </div>
           )}
 
@@ -299,9 +343,12 @@ export default function ForgotPassword() {
                     <input
                       id="recovery-email"
                       type="email"
-                      placeholder={email ? "" : "e.g. operator@domain.com"}
+                      placeholder="e.g. operator@domain.com"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (statusMessage) setStatusMessage(null);
+                      }}
                       required
                       autoFocus
                     />
@@ -309,31 +356,6 @@ export default function ForgotPassword() {
                   <small className="field-hint">
                     Enter the exact email used during operator signup or Google Single Sign-On.
                   </small>
-                </div>
-
-                <div className="quick-test-accounts">
-                  <span>Quick Test Nodes:</span>
-                  <button
-                    type="button"
-                    className="test-account-chip"
-                    onClick={() => setEmail("25004401110268@ljku.edu.in")}
-                  >
-                    25004401110268@ljku.edu.in
-                  </button>
-                  <button
-                    type="button"
-                    className="test-account-chip"
-                    onClick={() => setEmail("rachanamakwana204@gmail.com")}
-                  >
-                    rachanamakwana204@gmail.com
-                  </button>
-                  <button
-                    type="button"
-                    className="test-account-chip"
-                    onClick={() => setEmail("demo@omni-guard.local")}
-                  >
-                    demo@omni-guard.local
-                  </button>
                 </div>
 
                 <button
@@ -376,11 +398,9 @@ export default function ForgotPassword() {
                 </div>
                 <h2>Enter Security Code</h2>
                 <p>
-                  We have dispatched a cryptographic code to:
+                  Enter the 6-digit verification code sent to your registered email address.
                 </p>
-                <div className="email-badge-display">
-                  <Mail size={14} />
-                  <span>{email}</span>
+                <div style={{ marginTop: "6px" }}>
                   <button
                     type="button"
                     className="btn-edit-email"
@@ -390,7 +410,7 @@ export default function ForgotPassword() {
                     }}
                     title="Change email address"
                   >
-                    Change
+                    Use a different email
                   </button>
                 </div>
               </div>
@@ -605,10 +625,6 @@ export default function ForgotPassword() {
               </p>
 
               <div className="success-node-summary">
-                <div className="summary-row">
-                  <span>Operator Node:</span>
-                  <strong>{email}</strong>
-                </div>
                 <div className="summary-row">
                   <span>Authentication Status:</span>
                   <span className="badge-active">Ready for Sign In</span>

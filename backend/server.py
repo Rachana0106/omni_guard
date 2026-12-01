@@ -62,12 +62,21 @@ def launch_desktop_sentinel():
     """Wakes up the desktop floating avatar process."""
     agent_script = os.path.join(AGENT_DIR, "agent.py")
     try:
-        tasklist = subprocess.check_output("tasklist", shell=True).decode(errors="ignore")
-        if "agent.py" not in tasklist:
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            tasklist = subprocess.check_output("tasklist", shell=True).decode(errors="ignore")
+            if "agent.py" not in tasklist:
+                subprocess.Popen(
+                    [sys.executable, agent_script],
+                    cwd=AGENT_DIR,
+                    creationflags=creationflags
+                )
+        else:
             subprocess.Popen(
                 [sys.executable, agent_script],
                 cwd=AGENT_DIR,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | (subprocess.DETACHED_PROCESS if os.name == "nt" else 0)
+                creationflags=0
             )
         return {"status": "success", "message": "Sentinel Avatar activated."}
     except Exception as e:

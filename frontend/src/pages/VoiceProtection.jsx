@@ -5,1950 +5,895 @@ import {
   ArrowLeft,
   ShieldCheck,
   ShieldAlert,
-  PhoneCall,
-  PhoneOff,
-  Radio,
-  MapPin,
-  Building2,
-  Clock,
-  Sparkles,
-  Bot,
-  X,
-  Send,
-  RefreshCw,
-  AlertTriangle,
   UploadCloud,
   FileAudio,
-  CheckCircle,
-  Lock,
-  Pause,
-  Play,
-  Trash2,
-  Download,
   FileText,
-  Search,
+  AlertTriangle,
+  CheckCircle,
+  Trash2,
+  RefreshCw,
+  Clock,
+  X,
   ExternalLink,
-  Info,
-  Smartphone,
-  Check,
-  Eye,
-  AlertCircle
+  Square,
 } from "lucide-react";
 import "./VoiceProtection.css";
-import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
-
-const API_BASE = "http://localhost:8000";
+import { API_BASE, getAuthHeaders } from "../services/api";
+import { usePageCopilotContext } from "../context/CopilotContext";
+import Pagination from "../components/Pagination";
 
 function VoiceProtection() {
   const navigate = useNavigate();
 
-  // Active Module Tab: "upload" | "mic" | "live" | "history" | "intel"
-  const [activeTab, setActiveTab] = useState("upload");
+  // Input mode: "upload" | "mic" | "transcript"
+  const [inputMode, setInputMode] = useState("upload");
 
-  // Shared User Session Info
-  const storedUser = JSON.parse(localStorage.getItem("omniUser") || "{}");
-  const userId = storedUser.id || null;
+  // Module operational status
+  const [moduleStatus, setModuleStatus] = useState({
+    status: "Checking...",
+    stt_available: null,
+  });
 
-  // Shared Global Notifications & Errors
-  const [errorMessage, setErrorMessage] = useState(null);
-  const [actionMessage, setActionMessage] = useState(null);
+  // Shared UI states
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [analysisResult, setAnalysisResult] = useState(null);
 
-  // =========================================================================
-  // MODULE 1: AUDIO UPLOAD STUDIO
-  // =========================================================================
-  const [uploadTitle, setUploadTitle] = useState("");
-  const [uploadCallerId, setUploadCallerId] = useState("");
-  const [uploadLanguage, setUploadLanguage] = useState("en-IN");
+  // 1. Audio Upload state
   const [uploadedFile, setUploadedFile] = useState(null);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadScanResult, setUploadScanResult] = useState(null);
+  const [uploadLanguage, setUploadLanguage] = useState("en-IN");
+  const [uploadCallerId, setUploadCallerId] = useState("");
   const fileInputRef = useRef(null);
 
-  const handleFileDrop = (e) => {
-    e.preventDefault();
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      setUploadedFile(e.dataTransfer.files[0]);
-    }
-  };
-
-  const handleAudioUploadSubmit = async () => {
-    if (!uploadedFile) {
-      setErrorMessage("Please select or drop an audio file first.");
-      return;
-    }
-
-    setIsUploading(true);
-    setErrorMessage(null);
-
-    const formData = new FormData();
-    formData.append("file", uploadedFile);
-    formData.append("title", uploadTitle.trim() || uploadedFile.name);
-    formData.append("source_type", "upload");
-    formData.append("caller_id", uploadCallerId.trim() || "Unknown");
-    formData.append("language", uploadLanguage);
-    if (userId) formData.append("user_id", userId);
-
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/upload`, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        setUploadScanResult(data);
-        setActionMessage(`Forensic ingestion complete for "${data.title}"!`);
-        setTimeout(() => setActionMessage(null), 5000);
-        fetchConversations();
-      } else {
-        const err = await res.json();
-        throw new Error(err.detail || "Audio ingestion failed on server.");
-      }
-    } catch (err) {
-      setErrorMessage(err.message || "Failed to upload audio file.");
-    } finally {
-      setIsUploading(false);
-    }
-  };
-
-  // =========================================================================
-  // MODULE 2: MICROPHONE RECORDING STUDIO
-  // =========================================================================
+  // 2. Microphone Recording state
   const [isRecording, setIsRecording] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
-  const [recordDuration, setRecordDuration] = useState(0);
-  const [recordedAudioBlob, setRecordedAudioBlob] = useState(null);
-  const [recordedAudioUrl, setRecordedAudioUrl] = useState(null);
-  const [micTitle, setMicTitle] = useState("");
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [recordedBlob, setRecordedBlob] = useState(null);
   const [micCallerId, setMicCallerId] = useState("");
-  const [isSubmittingMic, setIsSubmittingMic] = useState(false);
-  const [micConsentGiven, setMicConsentGiven] = useState(false);
-
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
   const recordTimerRef = useRef(null);
-  const canvasRef = useRef(null);
-  const animationFrameRef = useRef(null);
-  const audioContextRef = useRef(null);
-  const analyserRef = useRef(null);
+  const mediaStreamRef = useRef(null);
 
-  // Format seconds to mm:ss
-  const formatTime = (secs) => {
-    const m = Math.floor(secs / 60).toString().padStart(2, "0");
-    const s = (secs % 60).toString().padStart(2, "0");
-    return `${m}:${s}`;
-  };
+  // 3. Transcript Text state
+  const [transcriptText, setTranscriptText] = useState("");
+  const [transcriptCallerId, setTranscriptCallerId] = useState("");
 
-  const startWaveformVisualizer = (stream) => {
-    try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      audioContextRef.current = ctx;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 64;
-      analyserRef.current = analyser;
-
-      const source = ctx.createMediaStreamSource(stream);
-      source.connect(analyser);
-
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const canvasCtx = canvas.getContext("2d");
-      const bufferLength = analyser.frequencyBinCount;
-      const dataArray = new Uint8Array(bufferLength);
-
-      const draw = () => {
-        animationFrameRef.current = requestAnimationFrame(draw);
-        analyser.getByteFrequencyData(dataArray);
-
-        canvasCtx.fillStyle = "#11141b";
-        canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
-
-        const barWidth = (canvas.width / bufferLength) * 2.5;
-        let barHeight;
-        let x = 0;
-
-        for (let i = 0; i < bufferLength; i++) {
-          barHeight = (dataArray[i] / 255) * canvas.height * 0.85;
-          canvasCtx.fillStyle = `rgb(${Math.min(255, barHeight * 3 + 180)}, 45, 45)`;
-          canvasCtx.fillRect(x, canvas.height - barHeight, barWidth, barHeight);
-          x += barWidth + 2;
-        }
-      };
-      draw();
-    } catch (e) {
-      console.warn("Waveform visualizer not supported in this environment:", e);
-    }
-  };
-
-  const stopWaveformVisualizer = () => {
-    if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
-    if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-      audioContextRef.current.close().catch(() => {});
-    }
-  };
-
-  const startMicRecording = async () => {
-    setErrorMessage(null);
-    if (!micConsentGiven) {
-      setErrorMessage("Please accept the microphone recording consent disclosure below to begin.");
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioChunksRef.current = [];
-      const recorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
-      };
-
-      recorder.onstop = () => {
-        const audioBlob = new Blob(audioChunksRef.current, { type: "audio/wav" });
-        setRecordedAudioBlob(audioBlob);
-        setRecordedAudioUrl(URL.createObjectURL(audioBlob));
-        stopWaveformVisualizer();
-        stream.getTracks().forEach((track) => track.stop());
-      };
-
-      recorder.start(250);
-      setIsRecording(true);
-      setIsPaused(false);
-      setRecordDuration(0);
-
-      recordTimerRef.current = setInterval(() => {
-        setRecordDuration((prev) => prev + 1);
-      }, 1000);
-
-      startWaveformVisualizer(stream);
-
-      // Record consent on server
-      fetch(`${API_BASE}/api/voice/consent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          consent_type: "microphone_recording",
-          user_id: userId,
-          status: "granted",
-        }),
-      }).catch(() => {});
-    } catch (err) {
-      setErrorMessage(
-        "Microphone access denied or audio device not found. Please permit microphone access in your browser."
-      );
-    }
-  };
-
-  const pauseMicRecording = () => {
-    if (mediaRecorderRef.current && isRecording && !isPaused) {
-      mediaRecorderRef.current.pause();
-      setIsPaused(true);
-      clearInterval(recordTimerRef.current);
-    }
-  };
-
-  const resumeMicRecording = () => {
-    if (mediaRecorderRef.current && isRecording && isPaused) {
-      mediaRecorderRef.current.resume();
-      setIsPaused(false);
-      recordTimerRef.current = setInterval(() => {
-        setRecordDuration((prev) => prev + 1);
-      }, 1000);
-    }
-  };
-
-  const stopMicRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      setIsPaused(false);
-      clearInterval(recordTimerRef.current);
-    }
-  };
-
-  const discardMicRecording = () => {
-    setRecordedAudioBlob(null);
-    setRecordedAudioUrl(null);
-    setRecordDuration(0);
-    setIsRecording(false);
-    setIsPaused(false);
-    clearInterval(recordTimerRef.current);
-    stopWaveformVisualizer();
-  };
-
-  const submitMicRecordingForAnalysis = async () => {
-    if (!recordedAudioBlob) return;
-    setIsSubmittingMic(true);
-    setErrorMessage(null);
-
-    const formData = new FormData();
-    const filename = `mic_capture_${Date.now()}.wav`;
-    formData.append("file", recordedAudioBlob, filename);
-    formData.append("title", micTitle.trim() || "Microphone Studio Recording");
-    formData.append("source_type", "microphone");
-    formData.append("caller_id", micCallerId.trim() || "User Microphone");
-    formData.append("language", "en-IN");
-    if (userId) formData.append("user_id", userId);
-
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/upload`, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        setUploadScanResult(data);
-        discardMicRecording();
-        setActiveTab("upload");
-        setActionMessage("Microphone recording dissected and logged to forensic database!");
-        setTimeout(() => setActionMessage(null), 5000);
-        fetchConversations();
-      } else {
-        const err = await res.json();
-        throw new Error(err.detail || "Server failed to analyze microphone recording.");
-      }
-    } catch (err) {
-      setErrorMessage(err.message || "Failed to submit recording.");
-    } finally {
-      setIsSubmittingMic(false);
-    }
-  };
-
-  // =========================================================================
-  // MODULE 3: LIVE INTERCEPTOR & STREAM WARNINGS
-  // =========================================================================
-  const [liveCallerNumber, setLiveCallerNumber] = useState("");
-  const [liveTranscript, setLiveTranscript] = useState("");
-  const [isLiveStreaming, setIsLiveStreaming] = useState(false);
-  const [liveAlertWarning, setLiveAlertWarning] = useState(null);
-  const [liveRiskScore, setLiveRiskScore] = useState(0);
-  const [liveRiskLevel, setLiveRiskLevel] = useState("CLEAN");
-  const [isEvaluatingLive, setIsEvaluatingLive] = useState(false);
-
-  const speechRecognitionRef = useRef(null);
-  const websocketRef = useRef(null);
-
-  // Setup Web Speech Recognition
-  useEffect(() => {
-    const SpeechRecognition =
-      window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = "en-IN";
-
-      recognition.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          interim += event.results[i][0].transcript;
-        }
-        setLiveTranscript(interim);
-
-        // Stream interim chunk to WebSocket if connected
-        if (
-          websocketRef.current &&
-          websocketRef.current.readyState === WebSocket.OPEN
-        ) {
-          websocketRef.current.send(
-            JSON.stringify({ type: "interim", text: interim })
-          );
-        }
-      };
-
-      recognition.onerror = () => {
-        setIsLiveStreaming(false);
-      };
-
-      speechRecognitionRef.current = recognition;
-    }
-  }, []);
-
-  const toggleLiveStreaming = () => {
-    if (isLiveStreaming) {
-      // Stop
-      if (speechRecognitionRef.current) speechRecognitionRef.current.stop();
-      if (websocketRef.current) websocketRef.current.close();
-      setIsLiveStreaming(false);
-      if (liveTranscript.trim()) {
-        evaluateDirectTranscript(liveTranscript);
-      }
-    } else {
-      // Start
-      setLiveTranscript("");
-      setLiveAlertWarning(null);
-      setLiveRiskScore(0);
-      setLiveRiskLevel("CLEAN");
-
-      // Connect to WebSocket
-      try {
-        const ws = new WebSocket("ws://localhost:8000/ws/voice/live-transcribe");
-        ws.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            if (data.risk_score !== undefined) setLiveRiskScore(data.risk_score);
-            if (data.risk_level) setLiveRiskLevel(data.risk_level);
-            if (data.alert_triggered) {
-              setLiveAlertWarning(
-                data.live_warning ||
-                  "🚨 COERCIVE VISHING EXTORTION DETECTED IN LIVE CALL STREAM!"
-              );
-            }
-          } catch (e) {}
-        };
-        websocketRef.current = ws;
-      } catch (e) {
-        console.warn("WebSocket could not connect:", e);
-      }
-
-      if (speechRecognitionRef.current) {
-        try {
-          speechRecognitionRef.current.start();
-          setIsLiveStreaming(true);
-        } catch (e) {
-          setIsLiveStreaming(true);
-        }
-      } else {
-        setIsLiveStreaming(true);
-      }
-    }
-  };
-
-  const evaluateDirectTranscript = async (textOverride = null) => {
-    const text = textOverride || liveTranscript;
-    if (!text.trim()) {
-      setErrorMessage("Enter or dictate a call transcript to evaluate.");
-      return;
-    }
-
-    setIsEvaluatingLive(true);
-    setErrorMessage(null);
-
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/analyze-transcript`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          transcript: text,
-          caller_id: liveCallerNumber.trim() || "Unknown",
-          title: `Live Intercept (${new Date().toLocaleTimeString()})`,
-          user_id: userId,
-          source_type: "live_stream",
-        }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        setUploadScanResult(data);
-        setActiveTab("upload");
-        setActionMessage("Live transcript evaluated and forensic record generated!");
-        setTimeout(() => setActionMessage(null), 5000);
-        fetchConversations();
-      } else {
-        throw new Error("Voice evaluation failed on server.");
-      }
-    } catch (err) {
-      setErrorMessage(err.message || "Failed to reach server gateway.");
-    } finally {
-      setIsEvaluatingLive(false);
-    }
-  };
-
-  // =========================================================================
-  // MODULE 4: FORENSIC HISTORY & AUDIT REPORTS
-  // =========================================================================
+  // 4. Recent Analysis History state (DB paginated)
   const [conversations, setConversations] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [riskFilter, setRiskFilter] = useState("ALL");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [selectedConversation, setSelectedConversation] = useState(null);
-  const [isReportModalOpen, setIsReportModalOpen] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(10);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyTotalPages, setHistoryTotalPages] = useState(1);
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyRiskFilter, setHistoryRiskFilter] = useState("ALL");
+  const [selectedDetail, setSelectedDetail] = useState(null);
 
-  const fetchConversations = async () => {
+  usePageCopilotContext({
+    page: "Voice & Vishing Protection",
+    route: "/voice-protection",
+    purpose: "Analyze call recordings, microphone notes, and transcripts for vishing indicators",
+    availableActions: ["Analyze audio upload", "Record voice note", "Analyze transcript", "Review history"],
+    currentInput: inputMode === "transcript" ? transcriptText.slice(0, 120) : uploadedFile?.name || null,
+    currentResult: analysisResult
+      ? {
+        verdict: analysisResult.verdict,
+        risk_level: analysisResult.risk_level,
+        risk_score: analysisResult.risk_score,
+      }
+      : null,
+    errors: errorMessage ? [errorMessage] : [],
+  });
+
+  const fetchModuleStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/voice/status`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setModuleStatus({
+          status: data.status || "Operational",
+          stt_available: Boolean(data.stt_available),
+        });
+      } else {
+        setModuleStatus({ status: "Unavailable", stt_available: false });
+      }
+    } catch {
+      setModuleStatus({ status: "Unavailable", stt_available: false });
+    }
+  };
+
+  const fetchHistory = async (
+    targetPage = historyPage,
+    targetSize = historyPageSize,
+    targetRisk = historyRiskFilter,
+    targetSearch = historySearch,
+  ) => {
     setHistoryLoading(true);
     try {
-      const url = `${API_BASE}/api/voice/conversations${
-        riskFilter !== "ALL" ? `?risk_level=${riskFilter}` : ""
-      }`;
-      const res = await fetch(url);
+      const params = new URLSearchParams({
+        page: String(targetPage),
+        page_size: String(targetSize),
+        risk_level: targetRisk,
+      });
+      if (targetSearch.trim()) {
+        params.set("search", targetSearch.trim());
+      }
+      const res = await fetch(`${API_BASE}/api/voice/conversations?${params.toString()}`, {
+        headers: getAuthHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         setConversations(data.conversations || []);
+        setHistoryTotal(data.total ?? 0);
+        setHistoryTotalPages(data.total_pages || 1);
+        if (data.page && data.page !== targetPage) {
+          setHistoryPage(data.page);
+        }
       }
-    } catch (e) {
-      console.warn("Could not fetch conversations:", e);
+    } catch {
+      // keep existing list if transient failure
     } finally {
       setHistoryLoading(false);
     }
   };
 
   useEffect(() => {
-    if (activeTab === "history") {
-      fetchConversations();
-    }
-  }, [activeTab, riskFilter]);
-
-  const viewFullConversationReport = async (id) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/conversation/${id}`);
-      if (res.ok) {
-        const data = await res.json();
-        setSelectedConversation(data);
-        setIsReportModalOpen(true);
+    Promise.resolve().then(() => fetchModuleStatus());
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
-    } catch (e) {
-      setErrorMessage("Could not load full conversation dossier.");
-    }
-  };
-
-  const deleteConversationRecord = async (id) => {
-    if (!window.confirm(`Are you sure you want to delete Voice Dossier #${id}?`)) return;
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/conversation/${id}`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        setActionMessage(`Conversation #${id} deleted from vault.`);
-        setTimeout(() => setActionMessage(null), 4000);
-        if (selectedConversation && selectedConversation.id === id) {
-          setIsReportModalOpen(false);
-          setSelectedConversation(null);
-        }
-        fetchConversations();
-      }
-    } catch (e) {
-      setErrorMessage("Failed to delete record.");
-    }
-  };
-
-  const exportConversationReport = (conv) => {
-    if (!conv) return;
-    const reportData = {
-      omni_guard_version: "2026.1 Enterprise",
-      dossier_id: conv.id,
-      generated_at: new Date().toISOString(),
-      metadata: {
-        title: conv.title,
-        source_type: conv.source_type,
-        duration_seconds: conv.duration,
-        caller_number: conv.caller_number,
-        caller_carrier: conv.caller_carrier,
-        caller_location: conv.caller_location,
-        risk_score: conv.risk_score,
-        risk_level: conv.risk_level,
-      },
-      transcript: conv.transcript,
-      segments: conv.segments,
-      indicators: conv.indicators,
-      recommendations: conv.recommendations,
-      disclaimer: conv.disclaimer,
     };
-
-    const blob = new Blob([JSON.stringify(reportData, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `OMNI_VOICE_REPORT_${conv.id}_${Date.now()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  // =========================================================================
-  // MODULE 5: CALLER INTEL, CONSENT GEOLOCATION & ANDROID REALITY
-  // =========================================================================
-  const [lookupNumber, setLookupNumber] = useState("");
-  const [callerProfile, setCallerProfile] = useState(null);
-  const [isLookingUp, setIsLookingUp] = useState(false);
-  const [spamNotes, setSpamNotes] = useState("");
-  const [spamCategory, setSpamCategory] = useState("vishing");
-  const [showSpamModal, setShowSpamModal] = useState(false);
-
-  // Consent Geolocation State
-  const [hasLocationConsent, setHasLocationConsent] = useState(false);
-  const [userLocation, setUserLocation] = useState(null);
-  const [locationError, setLocationError] = useState(null);
-  const [isLocating, setIsLocating] = useState(false);
-  const [androidMatrix, setAndroidMatrix] = useState(null);
-  const mapContainerRef = useRef(null);
-  const leafletMapInstanceRef = useRef(null);
-
-  useEffect(() => {
-    // Fetch Android Matrix
-    fetch(`${API_BASE}/api/voice/android-status`)
-      .then((res) => res.json())
-      .then((data) => setAndroidMatrix(data))
-      .catch(() => {});
   }, []);
 
-  const handleCallerLookup = async (numOverride = null) => {
-    const num = numOverride || lookupNumber;
-    if (!num.trim()) {
-      setErrorMessage("Please enter an E.164 phone number to look up.");
+  useEffect(() => {
+    Promise.resolve().then(() => fetchHistory(historyPage, historyPageSize, historyRiskFilter, historySearch));
+  }, [historyPage, historyPageSize, historyRiskFilter, historySearch]);
+
+  const formatDuration = (secs) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  const getRiskBadgeClass = (level) => {
+    const norm = (level || "CLEAN").toUpperCase();
+    if (norm === "CRITICAL") return "badge-critical";
+    if (norm === "HIGH") return "badge-high";
+    if (norm === "MEDIUM") return "badge-medium";
+    if (norm === "LOW") return "badge-low";
+    return "badge-clean";
+  };
+
+  const handleStartRecording = async () => {
+    setErrorMessage("");
+    setRecordedBlob(null);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setErrorMessage("Microphone recording is unavailable in this browser.");
       return;
     }
-
-    setIsLookingUp(true);
-    setErrorMessage(null);
-
     try {
-      const res = await fetch(
-        `${API_BASE}/api/voice/caller-lookup?phone=${encodeURIComponent(num.trim())}`
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setCallerProfile(data);
-      } else {
-        throw new Error("Lookup failed on server.");
-      }
-    } catch (e) {
-      setErrorMessage(e.message || "Failed to lookup caller.");
-    } finally {
-      setIsLookingUp(false);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (evt) => {
+        if (evt.data && evt.data.size > 0) {
+          audioChunksRef.current.push(evt.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        setRecordedBlob(blob);
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch {
+      setErrorMessage("Microphone access was denied or no audio input device was found.");
     }
   };
 
-  const handleReportSpam = async () => {
-    if (!lookupNumber.trim()) return;
-    try {
-      const res = await fetch(`${API_BASE}/api/voice/caller-report`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          phone_number: lookupNumber.trim(),
-          category: spamCategory,
-          notes: spamNotes,
-          reporter_id: userId,
-        }),
-      });
-
-      if (res.ok) {
-        setActionMessage(`Community vishing report logged for ${lookupNumber}!`);
-        setTimeout(() => setActionMessage(null), 4000);
-        setShowSpamModal(false);
-        setSpamNotes("");
-        handleCallerLookup();
-      }
-    } catch (e) {
-      setErrorMessage("Could not record spam report.");
+  const handleStopRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
   };
 
-  // Handle Location Sharing with Leaflet Map
-  const requestLocationSharing = () => {
-    if (!navigator.geolocation) {
-      setLocationError("Geolocation is not supported by your browser.");
-      return;
-    }
+  const handleAnalyze = async (e) => {
+    e.preventDefault();
+    if (isAnalyzing) return;
+    setErrorMessage("");
 
-    setIsLocating(true);
-    setLocationError(null);
+    if (inputMode === "upload") {
+      if (!uploadedFile) {
+        setErrorMessage("Please select an audio file before running analysis.");
+        return;
+      }
+      setIsAnalyzing(true);
+      try {
+        const formData = new FormData();
+        formData.append("file", uploadedFile);
+        formData.append("title", uploadedFile.name);
+        formData.append("source_type", "upload");
+        formData.append("caller_id", uploadCallerId.trim() || "Unknown");
+        formData.append("language", uploadLanguage);
 
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const loc = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          timestamp: new Date().toLocaleTimeString(),
-        };
-        setUserLocation(loc);
-        setHasLocationConsent(true);
-        setIsLocating(false);
-
-        // Record consent on server
-        fetch(`${API_BASE}/api/voice/consent`, {
+        const res = await fetch(`${API_BASE}/api/voice/upload`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders(),
+          body: formData,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || "Audio analysis failed.");
+        }
+        setAnalysisResult(data);
+        setHistoryPage(1);
+        fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
+      } catch (err) {
+        setErrorMessage(err.message || "Unable to analyze audio file.");
+      } finally {
+        setIsAnalyzing(false);
+      }
+      return;
+    }
+
+    if (inputMode === "mic") {
+      if (!recordedBlob) {
+        setErrorMessage("Please record an audio sample before running analysis.");
+        return;
+      }
+      setIsAnalyzing(true);
+      try {
+        const ext = recordedBlob.type.includes("ogg") ? "ogg" : "webm";
+        const fileObj = new File([recordedBlob], `mic_recording_${Date.now()}.${ext}`, {
+          type: recordedBlob.type || "audio/webm",
+        });
+        const formData = new FormData();
+        formData.append("file", fileObj);
+        formData.append("title", `Microphone Recording (${formatDuration(recordingSeconds)})`);
+        formData.append("source_type", "microphone");
+        formData.append("caller_id", micCallerId.trim() || "Unknown");
+        formData.append("language", uploadLanguage);
+
+        const res = await fetch(`${API_BASE}/api/voice/upload`, {
+          method: "POST",
+          headers: getAuthHeaders(),
+          body: formData,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || "Microphone recording analysis failed.");
+        }
+        setAnalysisResult(data);
+        setHistoryPage(1);
+        fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
+      } catch (err) {
+        setErrorMessage(err.message || "Unable to analyze microphone recording.");
+      } finally {
+        setIsAnalyzing(false);
+      }
+      return;
+    }
+
+    if (inputMode === "transcript") {
+      const cleaned = transcriptText.trim();
+      if (!cleaned) {
+        setErrorMessage("Please enter or paste a call transcript to analyze.");
+        return;
+      }
+      setIsAnalyzing(true);
+      try {
+        const res = await fetch(`${API_BASE}/api/voice/analyze-transcript`, {
+          method: "POST",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
-            consent_type: "location_sharing",
-            user_id: userId,
-            status: "granted",
+            transcript: cleaned,
+            caller_id: transcriptCallerId.trim() || "Unknown",
+            title: "Transcript Evaluation",
+            source_type: "transcript",
           }),
-        }).catch(() => {});
-
-        // Dynamically load Leaflet if not present and render map
-        renderLeafletMap(loc.lat, loc.lng, loc.accuracy);
-      },
-      (err) => {
-        setIsLocating(false);
-        setLocationError(`Location access denied: ${err.message}`);
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-    );
-  };
-
-  const stopLocationSharing = () => {
-    setUserLocation(null);
-    setHasLocationConsent(false);
-    if (leafletMapInstanceRef.current) {
-      leafletMapInstanceRef.current.remove();
-      leafletMapInstanceRef.current = null;
-    }
-    // Record revocation on server
-    fetch(`${API_BASE}/api/voice/consent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        consent_type: "location_sharing",
-        user_id: userId,
-        status: "revoked",
-      }),
-    }).catch(() => {});
-
-    setActionMessage("Location sharing terminated. Temporary GPS memory wiped.");
-    setTimeout(() => setActionMessage(null), 4000);
-  };
-
-  const renderLeafletMap = (lat, lng, accuracy) => {
-    const initMap = () => {
-      if (!window.L || !mapContainerRef.current) return;
-      if (leafletMapInstanceRef.current) {
-        leafletMapInstanceRef.current.remove();
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || "Transcript analysis failed.");
+        }
+        setAnalysisResult(data);
+        setHistoryPage(1);
+        fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
+      } catch (err) {
+        setErrorMessage(err.message || "Unable to analyze transcript.");
+      } finally {
+        setIsAnalyzing(false);
       }
-
-      const map = window.L.map(mapContainerRef.current).setView([lat, lng], 14);
-      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution:
-          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-      }).addTo(map);
-
-      window.L.marker([lat, lng])
-        .addTo(map)
-        .bindPopup("<b>Self-Shared Authorized Location</b><br>Captured via consent.")
-        .openPopup();
-
-      window.L.circle([lat, lng], {
-        radius: accuracy,
-        color: "#ef4444",
-        fillColor: "#ef4444",
-        fillOpacity: 0.15,
-      }).addTo(map);
-
-      leafletMapInstanceRef.current = map;
-    };
-
-    if (window.L) {
-      initMap();
-    } else {
-      // Load Leaflet CSS & JS
-      if (!document.getElementById("leaflet-css")) {
-        const link = document.createElement("link");
-        link.id = "leaflet-css";
-        link.rel = "stylesheet";
-        link.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
-        document.head.appendChild(link);
-      }
-      const script = document.createElement("script");
-      script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
-      script.onload = () => initMap();
-      document.head.appendChild(script);
     }
   };
 
-  // =========================================================================
-  // CENTRAL OMNI COPILOT INTEGRATION
-  // =========================================================================
-  const { openCopilot } = useCopilot();
+  const handleOpenHistoryItem = async (convId) => {
+    setErrorMessage("");
+    try {
+      const res = await fetch(`${API_BASE}/api/voice/conversation/${convId}`, {
+        headers: getAuthHeaders(),
+      });
+      if (!res.ok) {
+        throw new Error("Unable to load analysis record.");
+      }
+      const data = await res.json();
+      setSelectedDetail(data);
+    } catch (err) {
+      setErrorMessage(err.message || "Failed to load conversation details.");
+    }
+  };
 
-  usePageCopilotContext({
-    page: "Voice Protection",
-    route: "/voice-protection",
-    purpose: "Real-time AI voice deepfake detection, audio spectral analysis, caller ID spoof lookup, and vishing defense",
-    availableActions: ["Analyze audio file", "Lookup caller ID", "Test mic audio stream", "Export vishing report"],
-    currentInput: liveCallerNumber || uploadedFile?.name || null,
-    currentResult: uploadScanResult || (liveRiskScore ? { liveRiskScore, liveRiskLevel, liveTranscript } : null),
-    errors: errorMessage ? [errorMessage] : [],
-  });
+  const handleDeleteHistoryItem = async (e, convId) => {
+    e.stopPropagation();
+    try {
+      const res = await fetch(`${API_BASE}/api/voice/conversation/${convId}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        setConversations((prev) => prev.filter((c) => c.id !== convId));
+        if (selectedDetail?.id === convId) setSelectedDetail(null);
+      }
+    } catch {
+      setErrorMessage("Unable to delete analysis record.");
+    }
+  };
 
   return (
     <div className="voice-page">
       <div className="voice-container">
-        {/* HEADER */}
+        {/* A. PAGE HEADER */}
         <header className="voice-header">
           <div className="header-left">
             <button
+              type="button"
               className="back-btn"
               onClick={() => navigate("/dashboard")}
-              type="button"
             >
               <ArrowLeft size={16} />
               <span>Dashboard</span>
             </button>
             <div>
-              <h2>VOICE & VISHING PROTECTION SUITE</h2>
+              <h2>Voice &amp; Vishing Protection</h2>
               <p>
-                Speech-to-text transcription, social engineering interception,
-                caller circle intelligence, and Android telephony boundaries.
+                Analyze suspicious call recordings, microphone voice notes, or call transcripts for social engineering and vishing indicators.
               </p>
             </div>
           </div>
-          <div className="live-shield-pill">
-            <ShieldCheck size={16} style={{ color: "#10b981" }} />
-            <span>FOSS SENTINEL READY (0 PAID APIS)</span>
+
+          <div className="voice-status-pill">
+            <span
+              className={`status-dot ${moduleStatus.status === "Operational" ? "online" : "offline"}`}
+            />
+            <span>Engine: {moduleStatus.status}</span>
           </div>
         </header>
 
-        {/* NOTIFICATIONS */}
-        {actionMessage && (
-          <div className="voice-alert-banner banner-success">
-            <CheckCircle size={16} />
-            <span>{actionMessage}</span>
-          </div>
-        )}
-
         {errorMessage && (
-          <div className="voice-alert-banner banner-danger">
+          <div className="voice-error-banner" role="alert">
             <AlertTriangle size={16} />
             <span>{errorMessage}</span>
+            <button type="button" onClick={() => setErrorMessage("")} aria-label="Dismiss error">
+              <X size={14} />
+            </button>
           </div>
         )}
 
-        {/* 5-TAB SUITE NAVIGATION */}
-        <nav className="voice-tabs-nav">
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === "upload" ? "active" : ""}`}
-            onClick={() => setActiveTab("upload")}
-          >
-            <UploadCloud size={15} />
-            <span>1. Audio Ingestion Studio</span>
-          </button>
+        {/* B. MAIN ANALYSIS SECTION */}
+        <section className="voice-card">
+          <div className="voice-mode-bar" role="tablist" aria-label="Voice analysis input methods">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "upload"}
+              className={`mode-btn ${inputMode === "upload" ? "active" : ""}`}
+              onClick={() => {
+                setInputMode("upload");
+                setErrorMessage("");
+              }}
+            >
+              <UploadCloud size={15} />
+              <span>Audio Upload</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "mic"}
+              className={`mode-btn ${inputMode === "mic" ? "active" : ""}`}
+              onClick={() => {
+                setInputMode("mic");
+                setErrorMessage("");
+              }}
+            >
+              <Mic2 size={15} />
+              <span>Microphone Recording</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inputMode === "transcript"}
+              className={`mode-btn ${inputMode === "transcript" ? "active" : ""}`}
+              onClick={() => {
+                setInputMode("transcript");
+                setErrorMessage("");
+              }}
+            >
+              <FileText size={15} />
+              <span>Transcript Text</span>
+            </button>
+          </div>
 
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === "mic" ? "active" : ""}`}
-            onClick={() => setActiveTab("mic")}
-          >
-            <Mic2 size={15} />
-            <span>2. Microphone Studio</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === "live" ? "active" : ""}`}
-            onClick={() => setActiveTab("live")}
-          >
-            <Radio size={15} />
-            <span>3. Live Interceptor & Alerts</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === "history" ? "active" : ""}`}
-            onClick={() => setActiveTab("history")}
-          >
-            <FileText size={15} />
-            <span>4. Forensic Dossier & Reports</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tab-btn ${activeTab === "intel" ? "active" : ""}`}
-            onClick={() => setActiveTab("intel")}
-          >
-            <PhoneCall size={15} />
-            <span>5. Caller Intel & Geolocation</span>
-          </button>
-        </nav>
-
-        {/* ========================================================================= */}
-        {/* MODULE 1: AUDIO UPLOAD STUDIO */}
-        {/* ========================================================================= */}
-        {activeTab === "upload" && (
-          <div className="tab-pane-container">
-            <div className="upload-studio-grid">
-              <div
-                className="dropzone-box"
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={handleFileDrop}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    if (e.target.files && e.target.files.length > 0) {
-                      setUploadedFile(e.target.files[0]);
+          <form onSubmit={handleAnalyze} className="voice-analysis-form">
+            {inputMode === "upload" && (
+              <div className="input-panel">
+                <div
+                  className="dropzone-box"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files?.[0]) {
+                      setUploadedFile(e.dataTransfer.files[0]);
+                      setErrorMessage("");
                     }
                   }}
-                />
-                <FileAudio size={48} className="dropzone-icon" />
-                <h3>
-                  {uploadedFile
-                    ? `Selected: ${uploadedFile.name}`
-                    : "Drag & Drop Inbound Audio Recording"}
-                </h3>
-                <p>
-                  Supports WAV (PCM), MP3, M4A, OGG, WEBM. Maximum 25MB.
-                  Processed securely outside static public web directories.
-                </p>
-                <button
-                  type="button"
-                  className="btn-select-file"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    fileInputRef.current?.click();
-                  }}
+                  onClick={() => fileInputRef.current?.click()}
                 >
-                  Choose Audio File
-                </button>
-              </div>
-
-              {/* Upload Metadata Controls */}
-              <div className="upload-metadata-card">
-                <h4>Recording Metadata & Language Settings</h4>
-
-                <div className="form-group">
-                  <label>RECORDING TITLE (OPTIONAL)</label>
                   <input
-                    type="text"
-                    placeholder="e.g. Inbound Bank Call Capture"
-                    value={uploadTitle}
-                    onChange={(e) => setUploadTitle(e.target.value)}
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label>INBOUND CALLER NUMBER (E.164 FORMAT)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. +91 98250 XXXXX"
-                    value={uploadCallerId}
-                    onChange={(e) => setUploadCallerId(e.target.value)}
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label>SPEECH-TO-TEXT LANGUAGE MODEL</label>
-                  <select
-                    value={uploadLanguage}
-                    onChange={(e) => setUploadLanguage(e.target.value)}
-                  >
-                    <option value="en-IN">English (India - en-IN)</option>
-                    <option value="en-US">English (US - en-US)</option>
-                    <option value="hi-IN">Hindi (India - hi-IN)</option>
-                  </select>
-                </div>
-
-                <button
-                  type="button"
-                  className="btn-execute-ingestion"
-                  disabled={!uploadedFile || isUploading}
-                  onClick={handleAudioUploadSubmit}
-                >
-                  {isUploading ? (
-                    <>
-                      <RefreshCw size={16} className="spin-icon" />
-                      <span>Transcribing & Dissecting Audio...</span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck size={16} />
-                      <span>Execute Secure Ingestion & Analysis</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {/* RESULTS VIEW */}
-            {uploadScanResult && (
-              <div className="scan-results-card">
-                <div className="results-header-row">
-                  <div
-                    className={`risk-badge-gauge ${
-                      uploadScanResult.risk_level === "CRITICAL"
-                        ? "gauge-critical"
-                        : uploadScanResult.risk_level === "HIGH"
-                        ? "gauge-high"
-                        : uploadScanResult.risk_level === "MEDIUM"
-                        ? "gauge-med"
-                        : "gauge-clean"
-                    }`}
-                  >
-                    <span className="gauge-score">
-                      {uploadScanResult.risk_score}
-                    </span>
-                    <span className="gauge-label">
-                      {uploadScanResult.risk_level}
-                    </span>
-                  </div>
-
-                  <div className="results-title-box">
-                    <span className="verdict-pill">
-                      {uploadScanResult.verdict}
-                    </span>
-                    <h3>{uploadScanResult.title}</h3>
-                    <div className="results-meta-chips">
-                      <span>
-                        Duration: {uploadScanResult.duration || 0}s
-                      </span>
-                      <span>
-                        Language: {uploadScanResult.language || "en"}
-                      </span>
-                      <span>
-                        Caller:{" "}
-                        {uploadScanResult.caller_profile?.number || "Unknown"} (
-                        {uploadScanResult.caller_profile?.carrier || "N/A"})
-                      </span>
-                    </div>
-                  </div>
-
-                  {uploadScanResult.conversation_id && (
-                    <button
-                      type="button"
-                      className="btn-view-dossier"
-                      onClick={() =>
-                        viewFullConversationReport(
-                          uploadScanResult.conversation_id
-                        )
+                    ref={fileInputRef}
+                    type="file"
+                    accept="audio/*,.wav,.mp3,.ogg,.webm,.m4a,.flac"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      if (e.target.files?.[0]) {
+                        setUploadedFile(e.target.files[0]);
+                        setErrorMessage("");
                       }
-                    >
-                      <Eye size={15} /> View Full Dossier
-                    </button>
-                  )}
-                </div>
-
-                {/* TRANSCRIPT DISPLAY */}
-                <div className="transcript-preview-box">
-                  <label>EXTRACTED CONVERSATIONAL TRANSCRIPT</label>
-                  <p>
-                    {uploadScanResult.transcript ||
-                      "No vocal formants detected in audio file."}
-                  </p>
-                </div>
-
-                {/* DETECTED INDICATORS */}
-                <div className="indicators-grid">
-                  <label>DETECTED VISHING & SOCIAL ENGINEERING INDICATORS</label>
-                  {uploadScanResult.indicators &&
-                  uploadScanResult.indicators.length > 0 ? (
-                    <div className="indicators-list">
-                      {uploadScanResult.indicators.map((ind, i) => (
-                        <div
-                          key={i}
-                          className={`indicator-item item-${ind.severity.toLowerCase()}`}
-                        >
-                          <div className="ind-header">
-                            <AlertCircle size={15} />
-                            <strong>
-                              {ind.category.replace(/_/g, " ").toUpperCase()}
-                            </strong>
-                            <span className="severity-tag">
-                              {ind.severity}
-                            </span>
-                          </div>
-                          <blockquote className="ind-quote">
-                            "{ind.evidence_text}"
-                          </blockquote>
-                          <p className="ind-desc">{ind.explanation}</p>
-                        </div>
-                      ))}
+                    }}
+                  />
+                  <FileAudio size={28} className="dropzone-icon" />
+                  {uploadedFile ? (
+                    <div className="dropzone-selected">
+                      <strong>{uploadedFile.name}</strong>
+                      <span>{(uploadedFile.size / 1024).toFixed(1)} KB</span>
                     </div>
                   ) : (
-                    <div className="clean-state-box">
-                      <ShieldCheck size={20} style={{ color: "#10b981" }} />
-                      <span>
-                        Zero malicious coercion cues or credential solicitations
-                        detected in this recording.
-                      </span>
+                    <div className="dropzone-placeholder">
+                      <strong>Drop an audio file here or click to browse</strong>
+                      <span>Supports WAV, MP3, OGG, WEBM, M4A, FLAC</span>
                     </div>
                   )}
                 </div>
 
-                {/* RECOMMENDATIONS */}
-                {uploadScanResult.recommendations && (
-                  <div className="recommendations-box">
-                    <h4>Actionable Defense Countermeasures</h4>
-                    <ul>
-                      {uploadScanResult.recommendations.map((rec, i) => (
-                        <li key={i}>{rec}</li>
-                      ))}
-                    </ul>
+                <div className="form-row-two">
+                  <div className="form-field">
+                    <label htmlFor="upload-caller">Caller Number (optional)</label>
+                    <input
+                      id="upload-caller"
+                      type="text"
+                      value={uploadCallerId}
+                      onChange={(e) => setUploadCallerId(e.target.value)}
+                      placeholder="e.g. +91 98250 12345"
+                    />
                   </div>
-                )}
+                  <div className="form-field">
+                    <label htmlFor="upload-lang">Speech Language</label>
+                    <select
+                      id="upload-lang"
+                      value={uploadLanguage}
+                      onChange={(e) => setUploadLanguage(e.target.value)}
+                    >
+                      <option value="en-IN">English (India)</option>
+                      <option value="en-US">English (US)</option>
+                      <option value="en-GB">English (UK)</option>
+                      <option value="hi-IN">Hindi</option>
+                    </select>
+                  </div>
+                </div>
               </div>
             )}
-          </div>
-        )}
 
-        {/* ========================================================================= */}
-        {/* MODULE 2: MICROPHONE RECORDING STUDIO */}
-        {/* ========================================================================= */}
-        {activeTab === "mic" && (
-          <div className="tab-pane-container">
-            <div className="mic-studio-card">
-              <div className="mic-studio-header">
-                <Mic2 size={24} style={{ color: "#ef4444" }} />
-                <div>
-                  <h3>Browser Microphone Ingestion Studio</h3>
-                  <p>
-                    Capture real-time voice notes, ambient audio, or spoken
-                    conversations via Web Audio API.
+            {inputMode === "mic" && (
+              <div className="input-panel">
+                <div className="mic-box">
+                  <div className="mic-controls">
+                    {!isRecording ? (
+                      <button
+                        type="button"
+                        className="btn-record-start"
+                        onClick={handleStartRecording}
+                      >
+                        <Mic2 size={16} />
+                        <span>{recordedBlob ? "Record Again" : "Start Recording"}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-record-stop"
+                        onClick={handleStopRecording}
+                      >
+                        <Square size={15} />
+                        <span>Stop Recording ({formatDuration(recordingSeconds)})</span>
+                      </button>
+                    )}
+
+                    {recordedBlob && !isRecording && (
+                      <span className="recorded-meta">
+                        <CheckCircle size={14} />
+                        Recorded {formatDuration(recordingSeconds)} ({(recordedBlob.size / 1024).toFixed(1)} KB)
+                      </span>
+                    )}
+                  </div>
+                  <p className="mic-note">
+                    Records audio directly from your microphone only while active. No background call interception is performed.
                   </p>
                 </div>
-              </div>
 
-              {/* WAVEFORM CANVAS */}
-              <div className="waveform-container">
-                <canvas
-                  ref={canvasRef}
-                  width="700"
-                  height="120"
-                  className="waveform-canvas"
-                />
-                <div className="timer-badge">
-                  <Clock size={16} />
-                  <span>{formatTime(recordDuration)}</span>
-                  {isRecording && !isPaused && (
-                    <span className="rec-pulse-dot"></span>
-                  )}
+                <div className="form-field">
+                  <label htmlFor="mic-caller">Caller Number / Label (optional)</label>
+                  <input
+                    id="mic-caller"
+                    type="text"
+                    value={micCallerId}
+                    onChange={(e) => setMicCallerId(e.target.value)}
+                    placeholder="e.g. Unknown Bank Caller"
+                  />
                 </div>
               </div>
+            )}
 
-              {/* RECORDING CONTROLS */}
-              <div className="mic-controls-row">
-                {!isRecording ? (
-                  <button
-                    type="button"
-                    className="btn-mic-action btn-start-rec"
-                    onClick={startMicRecording}
-                  >
-                    <Mic2 size={16} /> Start Recording
-                  </button>
+            {inputMode === "transcript" && (
+              <div className="input-panel">
+                <div className="form-field">
+                  <label htmlFor="transcript-input">Call Transcript</label>
+                  <textarea
+                    id="transcript-input"
+                    rows={5}
+                    value={transcriptText}
+                    onChange={(e) => setTranscriptText(e.target.value)}
+                    placeholder="Paste or type what the caller said (e.g., 'Your bank account will be frozen in 10 minutes, share your OTP immediately...')"
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="transcript-caller">Caller Number / Label (optional)</label>
+                  <input
+                    id="transcript-caller"
+                    type="text"
+                    value={transcriptCallerId}
+                    onChange={(e) => setTranscriptCallerId(e.target.value)}
+                    placeholder="e.g. +1 800 555 0199"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="analyze-actions">
+              <button
+                type="submit"
+                className="btn-analyze-primary"
+                disabled={isAnalyzing || isRecording}
+              >
+                {isAnalyzing ? (
+                  <>
+                    <RefreshCw size={15} className="spin-icon" />
+                    <span>Analyzing...</span>
+                  </>
                 ) : (
                   <>
-                    {!isPaused ? (
-                      <button
-                        type="button"
-                        className="btn-mic-action btn-pause-rec"
-                        onClick={pauseMicRecording}
-                      >
-                        <Pause size={16} /> Pause
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-mic-action btn-resume-rec"
-                        onClick={resumeMicRecording}
-                      >
-                        <Play size={16} /> Resume
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      className="btn-mic-action btn-stop-rec"
-                      onClick={stopMicRecording}
-                    >
-                      <PhoneOff size={16} /> Stop Recording
-                    </button>
+                    <ShieldAlert size={15} />
+                    <span>
+                      {inputMode === "upload"
+                        ? "Analyze Audio"
+                        : inputMode === "mic"
+                          ? "Analyze Recording"
+                          : "Analyze Transcript"}
+                    </span>
                   </>
                 )}
+              </button>
+            </div>
+          </form>
+        </section>
 
-                {recordedAudioUrl && (
-                  <button
-                    type="button"
-                    className="btn-mic-action btn-discard"
-                    onClick={discardMicRecording}
-                  >
-                    <Trash2 size={16} /> Discard
-                  </button>
-                )}
+        {/* C. ANALYSIS RESULTS (shown only after an actual analysis) */}
+        {analysisResult && (
+          <section className="voice-card result-card">
+            <div className="result-header">
+              <div>
+                <span className="section-eyebrow">ANALYSIS RESULT</span>
+                <h3>{analysisResult.verdict || analysisResult.risk_level}</h3>
               </div>
-
-              {/* AUDIO PREVIEW PLAYER */}
-              {recordedAudioUrl && (
-                <div className="playback-preview-box">
-                  <label>RECORDING PREVIEW (IN-BROWSER PLAYBACK)</label>
-                  <audio
-                    src={recordedAudioUrl}
-                    controls
-                    className="audio-player-elem"
-                  />
-
-                  <div className="mic-submission-fields">
-                    <input
-                      type="text"
-                      placeholder="Title: e.g. Urgent Voicemail Dictation"
-                      value={micTitle}
-                      onChange={(e) => setMicTitle(e.target.value)}
-                    />
-                    <input
-                      type="text"
-                      placeholder="Caller ID: e.g. +91 98251 00000"
-                      value={micCallerId}
-                      onChange={(e) => setMicCallerId(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn-submit-mic"
-                      disabled={isSubmittingMic}
-                      onClick={submitMicRecordingForAnalysis}
-                    >
-                      {isSubmittingMic ? (
-                        <>
-                          <RefreshCw size={15} className="spin-icon" />{" "}
-                          Analyzing...
-                        </>
-                      ) : (
-                        <>
-                          <ShieldCheck size={15} /> Dissect Audio & Save
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* CONSENT NOTICE */}
-              <div className="consent-notice-card">
-                <div className="consent-checkbox-row">
-                  <input
-                    type="checkbox"
-                    id="mic-consent-cb"
-                    checked={micConsentGiven}
-                    onChange={(e) => setMicConsentGiven(e.target.checked)}
-                  />
-                  <label htmlFor="mic-consent-cb">
-                    <strong>User Microphone Access Consent:</strong> I explicitly
-                    authorize OMNI-GUARD to capture audio via my browser
-                    microphone for local forensic transcription and vishing
-                    evaluation.
-                  </label>
-                </div>
-                <p className="consent-footnote">
-                  <Info size={13} />
-                  <strong>Technical Reality:</strong> Browser microphone access
-                  captures audio received by the host microphone. It does not
-                  intercept both sides of an arbitrary cellular SIM phone call.
-                </p>
+              <div className="result-badges">
+                <span className={`risk-badge ${getRiskBadgeClass(analysisResult.risk_level)}`}>
+                  {analysisResult.risk_level}
+                </span>
+                <span className="score-pill">
+                  Risk Score: <strong>{analysisResult.risk_score ?? 0}/100</strong>
+                </span>
               </div>
             </div>
-          </div>
-        )}
 
-        {/* ========================================================================= */}
-        {/* MODULE 3: LIVE INTERCEPTOR & STREAM WARNINGS */}
-        {/* ========================================================================= */}
-        {activeTab === "live" && (
-          <div className="tab-pane-container">
-            {/* PULSING CRITICAL ALERT BANNER */}
-            {liveAlertWarning && (
-              <div className="live-critical-alert-banner">
-                <AlertTriangle size={24} className="alert-pulse-icon" />
-                <div>
-                  <strong>{liveAlertWarning}</strong>
-                  <p>
-                    IMMEDIATE COUNTERMEASURE: Do not disclose OTPs, PINs, or
-                    passwords. Hang up and verify through an official channel.
-                  </p>
-                </div>
+            {analysisResult.transcript && (
+              <div className="result-block">
+                <label>TRANSCRIPT</label>
+                <p className="transcript-box">{analysisResult.transcript}</p>
               </div>
             )}
 
-            <div className="live-controls-card">
-              <div className="live-inputs-row">
-                <div className="form-group flex-1">
-                  <label>INBOUND CALLER NUMBER (E.164 FORMAT)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. +91 98250 12345"
-                    value={liveCallerNumber}
-                    onChange={(e) => setLiveCallerNumber(e.target.value)}
-                  />
-                </div>
-
-                <div className="live-buttons-group">
-                  <button
-                    type="button"
-                    className={`btn-stream-toggle ${
-                      isLiveStreaming ? "streaming-active" : ""
-                    }`}
-                    onClick={toggleLiveStreaming}
-                  >
-                    {isLiveStreaming ? (
-                      <>
-                        <PhoneOff size={16} /> Stop Live Interception
-                      </>
-                    ) : (
-                      <>
-                        <Radio size={16} /> Start Live Stream Interceptor
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    className="btn-evaluate-stream"
-                    disabled={isEvaluatingLive || !liveTranscript.trim()}
-                    onClick={() => evaluateDirectTranscript()}
-                  >
-                    {isEvaluatingLive ? (
-                      <>
-                        <RefreshCw size={15} className="spin-icon" />{" "}
-                        Evaluating...
-                      </>
-                    ) : (
-                      "Evaluate & Commit to Dossier"
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {/* SIMULATION TEST CHIPS */}
-              <div className="sim-chips-bar">
-                <span className="sim-label">Quick Real-Time Simulation:</span>
-                <button
-                  type="button"
-                  className="chip-btn chip-danger"
-                  onClick={() => {
-                    setLiveCallerNumber("+91 98250 12345");
-                    const testText =
-                      "This is Officer Sharma calling from central police cyber crime cell. Your bank account is flagged for money laundering and will be blocked within 15 minutes. Disclose your 6-digit OTP immediately to avoid arrest warrant.";
-                    setLiveTranscript(testText);
-                    setLiveAlertWarning(
-                      "🚨 COERCIVE VISHING EXTORTION DETECTED IN LIVE CALL STREAM!"
-                    );
-                    setLiveRiskScore(99);
-                    setLiveRiskLevel("CRITICAL");
-                  }}
-                >
-                  🚨 Test Coercive Bank Vishing Call
-                </button>
-
-                <button
-                  type="button"
-                  className="chip-btn chip-safe"
-                  onClick={() => {
-                    setLiveCallerNumber("+91 79 2321 0000");
-                    const testText =
-                      "Hello team, confirming our sprint architecture review scheduled for tomorrow afternoon at two. Let me know if that works.";
-                    setLiveTranscript(testText);
-                    setLiveAlertWarning(null);
-                    setLiveRiskScore(10);
-                    setLiveRiskLevel("CLEAN");
-                  }}
-                >
-                  🛡️ Test Legitimate Review Call
-                </button>
-
-                <button
-                  type="button"
-                  className="chip-btn chip-warning"
-                  onClick={() => {
-                    setLiveCallerNumber("+1 800 555 0199");
-                    const testText =
-                      "This is Microsoft technical support. We detected dangerous trojan viruses on your Windows computer. Please install AnyDesk immediately and give us remote access to clean your device.";
-                    setLiveTranscript(testText);
-                    setLiveAlertWarning(
-                      "🚨 REMOTE ACCESS TROJAN (RAT) SCAM PATTERN DETECTED!"
-                    );
-                    setLiveRiskScore(88);
-                    setLiveRiskLevel("CRITICAL");
-                  }}
-                >
-                  ⚠️ Test Remote Access Trojan Scam
-                </button>
-              </div>
-
-              {/* LIVE TRANSCRIPT STREAM AREA */}
-              <div className="live-textarea-box">
-                <div className="textarea-header">
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "8px",
-                    }}
-                  >
-                    <Radio
-                      size={15}
-                      style={{
-                        color: isLiveStreaming ? "#ef4444" : "#38bdf8",
-                      }}
-                    />
-                    <strong>Inbound Speech Stream Streamer</strong>
-                  </div>
-                  {isLiveStreaming && (
-                    <span className="live-indicator-chip">
-                      <span className="dot-red"></span> Listening to acoustic
-                      stream...
-                    </span>
-                  )}
-                </div>
-                <textarea
-                  rows={4}
-                  placeholder="Live speech tokens or pasted call transcript will appear here in real-time..."
-                  value={liveTranscript}
-                  onChange={(e) => setLiveTranscript(e.target.value)}
-                />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* MODULE 4: FORENSIC HISTORY & AUDIT REPORTS */}
-        {/* ========================================================================= */}
-        {activeTab === "history" && (
-          <div className="tab-pane-container">
-            <div className="history-toolbar-card">
-              <div className="search-box">
-                <Search size={16} />
-                <input
-                  type="text"
-                  placeholder="Search by title, caller number, or carrier..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                />
-              </div>
-
-              <div className="filter-group">
-                <label>FILTER BY RISK:</label>
-                <select
-                  value={riskFilter}
-                  onChange={(e) => setRiskFilter(e.target.value)}
-                >
-                  <option value="ALL">All Risk Levels</option>
-                  <option value="CRITICAL">Critical Vishing</option>
-                  <option value="HIGH">High Risk</option>
-                  <option value="MEDIUM">Medium Suspicious</option>
-                  <option value="CLEAN">Clean / Authentic</option>
-                </select>
-                <button
-                  type="button"
-                  className="btn-refresh-history"
-                  onClick={fetchConversations}
-                >
-                  <RefreshCw size={14} /> Refresh
-                </button>
-              </div>
-            </div>
-
-            {/* CONVERSATIONS TABLE */}
-            <div className="history-table-container">
-              <table className="voice-dossier-table">
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>RECORDING DOSSIER</th>
-                    <th>SOURCE</th>
-                    <th>CALLER / CARRIER</th>
-                    <th>RISK LEVEL</th>
-                    <th>SCORE</th>
-                    <th>DATE / TIME</th>
-                    <th>ACTIONS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {conversations
-                    .filter((c) => {
-                      if (!searchTerm) return true;
-                      const q = searchTerm.toLowerCase();
-                      return (
-                        c.title?.toLowerCase().includes(q) ||
-                        c.caller_number?.toLowerCase().includes(q) ||
-                        c.caller_carrier?.toLowerCase().includes(q)
-                      );
-                    })
-                    .map((conv) => (
-                      <tr key={conv.id}>
-                        <td>#{conv.id}</td>
-                        <td>
-                          <strong>{conv.title}</strong>
-                          <small>Duration: {conv.duration}s</small>
-                        </td>
-                        <td>
-                          <span
-                            className={`source-badge badge-${conv.source_type}`}
-                          >
-                            {conv.source_type.replace(/_/g, " ")}
-                          </span>
-                        </td>
-                        <td>
-                          <div>{conv.caller_number || "Unknown"}</div>
-                          <small>{conv.caller_carrier || "N/A"}</small>
-                        </td>
-                        <td>
-                          <span
-                            className={`risk-pill pill-${conv.risk_level.toLowerCase()}`}
-                          >
-                            {conv.risk_level}
-                          </span>
-                        </td>
-                        <td>
-                          <strong
-                            style={{
-                              color:
-                                conv.risk_score >= 70
-                                  ? "#ef4444"
-                                  : conv.risk_score >= 40
-                                  ? "#f59e0b"
-                                  : "#10b981",
-                            }}
-                          >
-                            {conv.risk_score}/100
-                          </strong>
-                        </td>
-                        <td>
-                          {conv.created_at
-                            ? new Date(conv.created_at).toLocaleString()
-                            : "N/A"}
-                        </td>
-                        <td>
-                          <div className="action-buttons-cell">
-                            <button
-                              type="button"
-                              className="btn-table-action btn-view"
-                              onClick={() =>
-                                viewFullConversationReport(conv.id)
-                              }
-                              title="View Full Forensic Dossier"
-                            >
-                              <Eye size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-table-action btn-delete"
-                              onClick={() => deleteConversationRecord(conv.id)}
-                              title="Delete Record"
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-
-                  {conversations.length === 0 && !historyLoading && (
-                    <tr>
-                      <td
-                        colSpan={8}
-                        style={{ textAlign: "center", padding: "30px", color: "#64748b" }}
-                      >
-                        No voice conversation records logged in forensic
-                        vault yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* MODULE 5: CALLER INTEL, CONSENT GEOLOCATION & ANDROID REALITY */}
-        {/* ========================================================================= */}
-        {activeTab === "intel" && (
-          <div className="tab-pane-container">
-            {/* SUB-SECTION A: TELECOM CALLER PROFILER */}
-            <div className="intel-grid">
-              <div className="intel-card">
-                <div className="card-header">
-                  <PhoneCall size={18} style={{ color: "#ef4444" }} />
-                  <h4>E.164 Telecom Caller Profiler</h4>
-                </div>
-                <div className="lookup-input-box">
-                  <input
-                    type="text"
-                    placeholder="Enter phone number (+91 98250 12345 or +1 415 555 0199)"
-                    value={lookupNumber}
-                    onChange={(e) => setLookupNumber(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="btn-lookup-action"
-                    disabled={isLookingUp}
-                    onClick={() => handleCallerLookup()}
-                  >
-                    {isLookingUp ? (
-                      <RefreshCw size={14} className="spin-icon" />
-                    ) : (
-                      "Lookup"
-                    )}
-                  </button>
-                </div>
-
-                {callerProfile && (
-                  <div className="caller-profile-data">
-                    <div className="profile-row">
-                      <span>Carrier:</span>
-                      <strong>{callerProfile.carrier}</strong>
-                    </div>
-                    <div className="profile-row">
-                      <span>Geographic Circle:</span>
-                      <strong>{callerProfile.location}</strong>
-                    </div>
-                    <div className="profile-row">
-                      <span>Line Classification:</span>
-                      <strong>{callerProfile.line_type}</strong>
-                    </div>
-                    <div className="profile-row">
-                      <span>Timezone:</span>
-                      <strong>{callerProfile.timezone}</strong>
-                    </div>
-                    <div className="profile-row">
-                      <span>Reputation Tag:</span>
-                      <strong
-                        className={
-                          callerProfile.risk_tag.includes("High") ||
-                          callerProfile.risk_tag.includes("CRITICAL")
-                            ? "text-red"
-                            : "text-green"
-                        }
-                      >
-                        {callerProfile.risk_tag}
-                      </strong>
-                    </div>
-
-                    <div className="spam-actions-row">
-                      <button
-                        type="button"
-                        className="btn-report-spam"
-                        onClick={() => setShowSpamModal(true)}
-                      >
-                        <AlertTriangle size={14} /> Report as Spam / Vishing
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* SUB-SECTION B: CONSENT GEOLOCATION RADAR */}
-              <div className="intel-card">
-                <div className="card-header">
-                  <MapPin size={18} style={{ color: "#10b981" }} />
-                  <h4>Consent-Based Geolocation Radar</h4>
-                </div>
-                <p className="intel-info-text">
-                  Allows authorized users to voluntarily share their live GPS
-                  coordinates with emergency response. OpenStreetMap (OSM)
-                  compliant.
+            <div className="result-block">
+              <label>EXPLANATION</label>
+              {analysisResult.reasons?.length > 0 ? (
+                <ul className="plain-list">
+                  {analysisResult.reasons.map((r, idx) => (
+                    <li key={idx}>{r}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="muted-copy">
+                  {analysisResult.risk_score >= 40
+                    ? "Suspicious social engineering or coercion patterns were detected."
+                    : "No significant vishing indicators were detected in this input."}
                 </p>
-
-                {!hasLocationConsent ? (
-                  <button
-                    type="button"
-                    className="btn-share-location"
-                    onClick={requestLocationSharing}
-                    disabled={isLocating}
-                  >
-                    {isLocating ? (
-                      <>
-                        <RefreshCw size={14} className="spin-icon" /> Acquiring
-                        Satellites...
-                      </>
-                    ) : (
-                      <>
-                        <MapPin size={14} /> Share My GPS Location (With Consent)
-                      </>
-                    )}
-                  </button>
-                ) : (
-                  <div className="location-active-box">
-                    <div className="loc-status-row">
-                      <span className="dot-green"></span>
-                      <strong>Location Active:</strong>{" "}
-                      {userLocation?.lat.toFixed(4)},{" "}
-                      {userLocation?.lng.toFixed(4)} (Accuracy: ~
-                      {Math.round(userLocation?.accuracy || 0)}m)
-                    </div>
-                    <button
-                      type="button"
-                      className="btn-stop-sharing"
-                      onClick={stopLocationSharing}
-                    >
-                      Stop Sharing & Purge Coordinates
-                    </button>
-                  </div>
-                )}
-
-                {locationError && (
-                  <div className="loc-error-text">{locationError}</div>
-                )}
-
-                {/* LEAFLET MAP CONTAINER */}
-                <div
-                  ref={mapContainerRef}
-                  className="osm-map-container"
-                  style={{
-                    display: hasLocationConsent ? "block" : "none",
-                    height: "220px",
-                    marginTop: "12px",
-                    borderRadius: "8px",
-                  }}
-                />
-
-                <p className="telecom-truth-disclaimer">
-                  <Info size={13} />
-                  <strong>Telecom Privacy Reality:</strong> Mobile phone numbers
-                  do NOT broadcast live GPS to third parties. Tower triangulation
-                  is restricted to law enforcement with legal warrants.
-                </p>
-              </div>
+              )}
             </div>
 
-            {/* SUB-SECTION C: ANDROID INTEGRATION MATRIX */}
-            {androidMatrix && (
-              <div className="android-matrix-card">
-                <div className="card-header">
-                  <Smartphone size={18} style={{ color: "#38bdf8" }} />
-                  <h4>
-                    Android Telephony Integration & Operating System Boundaries
-                  </h4>
-                </div>
-
-                <div className="android-restriction-banner">
-                  <AlertTriangle size={18} />
-                  <div>
-                    <strong>
-                      Cellular Downlink/Uplink Interception:{" "}
-                      {
-                        androidMatrix.cellular_downlink_uplink_recording
-                          .status
-                      }
-                    </strong>
-                    <p>
-                      {
-                        androidMatrix.cellular_downlink_uplink_recording
-                          .technical_reason
-                      }
-                    </p>
-                  </div>
-                </div>
-
-                <div className="matrix-features-grid">
-                  {androidMatrix.supported_features.map((feat, i) => (
-                    <div key={i} className="matrix-feature-card">
-                      <div className="feat-header">
-                        <CheckCircle size={15} style={{ color: "#10b981" }} />
-                        <strong>{feat.feature}</strong>
-                        <span className="status-tag">{feat.status}</span>
+            <div className="result-block">
+              <label>DETECTED SUSPICIOUS INDICATORS ({analysisResult.indicators?.length || 0})</label>
+              {analysisResult.indicators?.length > 0 ? (
+                <div className="indicators-list">
+                  {analysisResult.indicators.map((ind, idx) => (
+                    <div key={idx} className="indicator-item">
+                      <div className="indicator-top">
+                        <strong>{ind.category}</strong>
+                        <span className={`risk-badge ${getRiskBadgeClass(ind.severity)}`}>
+                          {ind.severity}
+                        </span>
                       </div>
-                      <small className="api-tag">API: {feat.api}</small>
-                      <p>{feat.description}</p>
+                      <p className="indicator-evidence">&ldquo;{ind.evidence_text}&rdquo;</p>
+                      <small>{ind.explanation}</small>
                     </div>
                   ))}
                 </div>
+              ) : (
+                <p className="muted-copy">No suspicious indicators detected.</p>
+              )}
+            </div>
+
+            <div className="result-block">
+              <label>RECOMMENDED SAFETY ACTION</label>
+              <ul className="plain-list">
+                {(analysisResult.recommendations || []).map((rec, idx) => (
+                  <li key={idx}>{rec}</li>
+                ))}
+              </ul>
+            </div>
+
+            {analysisResult.scan_id && (
+              <div className="result-footer">
+                <button
+                  type="button"
+                  className="btn-secondary-link"
+                  onClick={() => navigate(`/reports/scan/${analysisResult.scan_id}`)}
+                >
+                  <ExternalLink size={14} />
+                  <span>Open Full Scan Report</span>
+                </button>
               </div>
             )}
-          </div>
+          </section>
         )}
 
-        {/* ========================================================================= */}
-        {/* DOSSIER REPORT MODAL */}
-        {/* ========================================================================= */}
-        {isReportModalOpen && selectedConversation && (
-          <div className="modal-backdrop" onClick={() => setIsReportModalOpen(false)}>
-            <div
-              className="dossier-modal"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="modal-header">
+        {/* D. RECENT ANALYSIS HISTORY */}
+        <section className="voice-card">
+          <div className="history-header" style={{ flexWrap: "wrap" }}>
+            <div>
+              <h3>Recent Analysis History</h3>
+              <p>Saved voice and transcript evaluations for your account.</p>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                value={historySearch}
+                onChange={(e) => {
+                  setHistorySearch(e.target.value);
+                  setHistoryPage(1);
+                }}
+                placeholder="Search title, caller, text..."
+                style={{
+                  background: "var(--bg-main, #090b0e)",
+                  border: "1px solid var(--border, rgba(255,255,255,0.12))",
+                  borderRadius: "8px",
+                  padding: "6px 10px",
+                  color: "var(--text-primary, #e2e8f0)",
+                  fontSize: "12.5px",
+                }}
+              />
+              <select
+                value={historyRiskFilter}
+                onChange={(e) => {
+                  setHistoryRiskFilter(e.target.value);
+                  setHistoryPage(1);
+                }}
+                aria-label="Filter history by risk level"
+                style={{
+                  background: "var(--bg-main, #090b0e)",
+                  border: "1px solid var(--border, rgba(255,255,255,0.12))",
+                  borderRadius: "8px",
+                  padding: "6px 10px",
+                  color: "var(--text-primary, #e2e8f0)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <option value="ALL">All Risk Levels</option>
+                <option value="CRITICAL">Critical</option>
+                <option value="HIGH">High</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="LOW">Low</option>
+                <option value="CLEAN">Clean</option>
+              </select>
+              <button
+                type="button"
+                className="btn-refresh"
+                onClick={() => fetchHistory(historyPage, historyPageSize, historyRiskFilter, historySearch)}
+                disabled={historyLoading}
+              >
+                <RefreshCw size={14} className={historyLoading ? "spin-icon" : ""} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {conversations.length === 0 ? (
+            <div className="empty-history">
+              <ShieldCheck size={28} />
+              <p>{historyLoading ? "Loading analysis history..." : "No voice or transcript analyses recorded yet."}</p>
+            </div>
+          ) : (
+            <div className="history-list">
+              {conversations.map((item) => (
+                <div
+                  key={item.id}
+                  className="history-row"
+                  onClick={() => handleOpenHistoryItem(item.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") handleOpenHistoryItem(item.id);
+                  }}
+                >
+                  <div className="history-row-main">
+                    <strong>{item.title}</strong>
+                    <div className="history-meta">
+                      <span>
+                        <Clock size={12} />{" "}
+                        {item.created_at ? new Date(item.created_at).toLocaleString() : "Unknown time"}
+                      </span>
+                      <span>Source: {item.source_type || "voice"}</span>
+                      <span>Score: {item.risk_score ?? 0}/100</span>
+                    </div>
+                  </div>
+                  <div className="history-row-actions">
+                    <span className={`risk-badge ${getRiskBadgeClass(item.risk_level)}`}>
+                      {item.risk_level || "CLEAN"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-icon-delete"
+                      onClick={(e) => handleDeleteHistoryItem(e, item.id)}
+                      title="Delete record"
+                      aria-label="Delete record"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <Pagination
+            page={historyPage}
+            pageSize={historyPageSize}
+            total={historyTotal}
+            totalPages={historyTotalPages}
+            loading={historyLoading}
+            onPageChange={(nextPage) => setHistoryPage(nextPage)}
+            onPageSizeChange={(nextSize) => {
+              setHistoryPageSize(nextSize);
+              setHistoryPage(1);
+            }}
+          />
+        </section>
+
+        {/* INDIVIDUAL HISTORY DETAIL MODAL */}
+        {selectedDetail && (
+          <div className="voice-modal-overlay" onClick={() => setSelectedDetail(null)}>
+            <div className="voice-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="voice-modal-header">
                 <div>
-                  <span className="modal-tag">FORENSIC SECURITY DOSSIER</span>
-                  <h3>{selectedConversation.title}</h3>
+                  <h3>{selectedDetail.title}</h3>
+                  <small>
+                    {selectedDetail.created_at
+                      ? new Date(selectedDetail.created_at).toLocaleString()
+                      : ""}{" "}
+                    &bull; Caller: {selectedDetail.caller_number || "Unknown"}
+                  </small>
                 </div>
                 <button
                   type="button"
-                  className="btn-close-modal"
-                  onClick={() => setIsReportModalOpen(false)}
+                  className="btn-modal-close"
+                  onClick={() => setSelectedDetail(null)}
+                  aria-label="Close details"
                 >
                   <X size={18} />
                 </button>
               </div>
 
-              <div className="modal-body-content">
-                {/* RISK INDEX SUMMARY */}
-                <div className="dossier-summary-banner">
-                  <div
-                    className={`dossier-score-gauge gauge-${selectedConversation.risk_level.toLowerCase()}`}
-                  >
-                    <span>{selectedConversation.risk_score}</span>
-                    <small>{selectedConversation.risk_level}</small>
-                  </div>
-                  <div className="dossier-meta">
-                    <div className="meta-row">
-                      <span>Dossier ID:</span> #{selectedConversation.id}
-                    </div>
-                    <div className="meta-row">
-                      <span>Caller Number:</span>{" "}
-                      {selectedConversation.caller_number || "Unknown"}
-                    </div>
-                    <div className="meta-row">
-                      <span>Carrier & Circle:</span>{" "}
-                      {selectedConversation.caller_carrier || "N/A"} /{" "}
-                      {selectedConversation.caller_location || "N/A"}
-                    </div>
-                    <div className="meta-row">
-                      <span>Audio Duration:</span>{" "}
-                      {selectedConversation.duration} seconds
-                    </div>
-                  </div>
+              <div className="result-badges" style={{ marginBottom: "14px" }}>
+                <span className={`risk-badge ${getRiskBadgeClass(selectedDetail.risk_level)}`}>
+                  {selectedDetail.risk_level}
+                </span>
+                <span className="score-pill">
+                  Risk Score: <strong>{selectedDetail.risk_score ?? 0}/100</strong>
+                </span>
+              </div>
+
+              {selectedDetail.transcript && (
+                <div className="result-block">
+                  <label>TRANSCRIPT</label>
+                  <p className="transcript-box">{selectedDetail.transcript}</p>
                 </div>
+              )}
 
-                {/* AUTHENTICATED AUDIO PLAYBACK */}
-                {selectedConversation.has_audio && (
-                  <div className="modal-audio-box">
-                    <label>ORIGINAL ENCRYPTED AUDIO STREAM</label>
-                    <audio
-                      controls
-                      src={`${API_BASE}/api/voice/audio/${selectedConversation.id}`}
-                      className="modal-audio-player"
-                    />
-                  </div>
-                )}
-
-                {/* FULL TRANSCRIPT & TIMESTAMPS */}
-                <div className="modal-transcript-box">
-                  <label>FORENSIC TRANSCRIPT</label>
-                  <p>{selectedConversation.transcript}</p>
-                </div>
-
-                {/* TIMESTAMPTED SEGMENTS */}
-                {selectedConversation.segments &&
-                  selectedConversation.segments.length > 0 && (
-                    <div className="modal-segments-box">
-                      <label>TIMESTAMPED CONVERSATIONAL SEGMENTS</label>
-                      <div className="segments-list">
-                        {selectedConversation.segments.map((seg, i) => (
-                          <div key={i} className="segment-row">
-                            <span className="seg-time">
-                              [{seg.start_time}s - {seg.end_time}s]
-                            </span>
-                            <strong className="seg-speaker">
-                              {seg.speaker_label}:
-                            </strong>
-                            <span className="seg-text">{seg.text}</span>
-                          </div>
-                        ))}
+              <div className="result-block">
+                <label>DETECTED INDICATORS ({selectedDetail.indicators?.length || 0})</label>
+                {selectedDetail.indicators?.length > 0 ? (
+                  <div className="indicators-list">
+                    {selectedDetail.indicators.map((ind, idx) => (
+                      <div key={idx} className="indicator-item">
+                        <div className="indicator-top">
+                          <strong>{ind.category}</strong>
+                          <span className={`risk-badge ${getRiskBadgeClass(ind.severity)}`}>
+                            {ind.severity}
+                          </span>
+                        </div>
+                        <p className="indicator-evidence">&ldquo;{ind.evidence_text}&rdquo;</p>
+                        <small>{ind.explanation}</small>
                       </div>
-                    </div>
-                  )}
-
-                {/* DETECTED INDICATORS */}
-                <div className="modal-indicators-box">
-                  <label>VISHING TACTICS IDENTIFIED</label>
-                  {selectedConversation.indicators?.map((ind, i) => (
-                    <div
-                      key={i}
-                      className={`modal-ind-item ind-${ind.severity.toLowerCase()}`}
-                    >
-                      <div className="ind-top">
-                        <strong>
-                          {ind.category.replace(/_/g, " ").toUpperCase()}
-                        </strong>
-                        <span className="ind-severity">{ind.severity}</span>
-                      </div>
-                      <blockquote className="ind-quote">
-                        "{ind.evidence_text}"
-                      </blockquote>
-                      <p>{ind.explanation}</p>
-                    </div>
-                  ))}
-                </div>
-
-                {/* COUNTERMEASURES */}
-                <div className="modal-recommendations-box">
-                  <label>RECOMMENDED PROTECTIVE ACTIONS</label>
-                  <ul>
-                    {selectedConversation.recommendations?.map((rec, i) => (
-                      <li key={i}>{rec}</li>
                     ))}
-                  </ul>
-                </div>
+                  </div>
+                ) : (
+                  <p className="muted-copy">No suspicious indicators detected.</p>
+                )}
               </div>
 
-              {/* MODAL FOOTER */}
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn-export-dossier"
-                  onClick={() =>
-                    exportConversationReport(selectedConversation)
-                  }
-                >
-                  <Download size={15} /> Export Security Report (.json)
-                </button>
-                <button
-                  type="button"
-                  className="btn-delete-dossier"
-                  onClick={() =>
-                    deleteConversationRecord(selectedConversation.id)
-                  }
-                >
-                  <Trash2 size={15} /> Delete Record
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* SPAM REPORT MODAL */}
-        {showSpamModal && (
-          <div className="modal-backdrop" onClick={() => setShowSpamModal(false)}>
-            <div
-              className="spam-report-modal"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="modal-header">
-                <h3>Report Number as Spam / Vishing</h3>
-                <button
-                  type="button"
-                  className="btn-close-modal"
-                  onClick={() => setShowSpamModal(false)}
-                >
-                  <X size={16} />
-                </button>
-              </div>
-              <div className="modal-body-content">
-                <div className="form-group">
-                  <label>PHONE NUMBER</label>
-                  <input type="text" value={lookupNumber} disabled />
-                </div>
-
-                <div className="form-group">
-                  <label>SCAM CATEGORY</label>
-                  <select
-                    value={spamCategory}
-                    onChange={(e) => setSpamCategory(e.target.value)}
-                  >
-                    <option value="vishing">Coercive Vishing Call</option>
-                    <option value="bank_scam">Bank / OTP Extortion</option>
-                    <option value="extortion">Police / Customs Impersonation</option>
-                    <option value="robocall">Automated Robocall</option>
-                  </select>
-                </div>
-
-                <div className="form-group">
-                  <label>EVIDENCE / INCIDENT NOTES</label>
-                  <textarea
-                    rows={3}
-                    placeholder="Describe what the caller requested (e.g. asked for OTP, claimed to be HDFC bank)..."
-                    value={spamNotes}
-                    onChange={(e) => setSpamNotes(e.target.value)}
-                  />
-                </div>
-              </div>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn-submit-spam"
-                  onClick={handleReportSpam}
-                >
-                  Submit to Global Vishing Ledger
-                </button>
+              <div className="result-block">
+                <label>RECOMMENDED SAFETY ACTION</label>
+                <ul className="plain-list">
+                  {(selectedDetail.recommendations || []).map((rec, idx) => (
+                    <li key={idx}>{rec}</li>
+                  ))}
+                </ul>
               </div>
             </div>
           </div>

@@ -18,15 +18,10 @@ if PROJECT_ROOT not in sys.path:
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-CONFIG_PATH = os.path.join(PROJECT_ROOT, "database", "config", "database_config.py")
-spec = importlib.util.spec_from_file_location("omni_database_config", CONFIG_PATH)
-omni_db_config = importlib.util.module_from_spec(spec)
-sys.modules["omni_database_config"] = omni_db_config
-spec.loader.exec_module(omni_db_config)
+from database import Base, DATABASE_URL
+import models  # Register all SQLAlchemy models on the same Base
 
-Base = omni_db_config.Base
-DATABASE_URL = omni_db_config.DATABASE_URL
-import models  # Register all SQLAlchemy models
+MIGRATION_URL = os.getenv("MIGRATION_DATABASE_URL", "").strip() or DATABASE_URL
 
 config = context.config
 
@@ -35,13 +30,13 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-# Override sqlalchemy.url with our authoritative dynamic DATABASE_URL
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+# Override sqlalchemy.url with our authoritative dynamic URL (escape % for ConfigParser)
+config.set_main_option("sqlalchemy.url", MIGRATION_URL.replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = config.get_main_option("sqlalchemy.url")
+    url = MIGRATION_URL
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -57,7 +52,7 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
     configuration = config.get_section(config.config_ini_section) or {}
-    configuration["sqlalchemy.url"] = DATABASE_URL
+    configuration["sqlalchemy.url"] = MIGRATION_URL
 
     connectable = engine_from_config(
         configuration,
@@ -65,7 +60,7 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
 
-    is_sqlite = DATABASE_URL.startswith("sqlite")
+    is_sqlite = MIGRATION_URL.startswith("sqlite")
 
     with connectable.connect() as connection:
         context.configure(

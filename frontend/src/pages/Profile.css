@@ -4,7 +4,7 @@
 
 .profile-page {
   min-height: 100vh;
-  background-color: #090b0e;
+  background-color: var(--bg-surface-deep);
   color: #e5e7eb;
   padding: 30px 40px;
   box-sizing: border-box;
@@ -28,7 +28,7 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   padding: 8px 16px;
@@ -40,7 +40,7 @@
 }
 
 .back-btn:hover {
-  background: #1c2230;
+  background: var(--bg-hover-surface);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.25);
 }
@@ -55,7 +55,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   padding: 8px 14px;
@@ -67,7 +67,7 @@
 }
 
 .export-dossier-btn:hover {
-  background: #283548;
+  background: var(--bg-slate-btn-hover);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.25);
 }
@@ -97,7 +97,7 @@
   display: flex;
   align-items: center;
   gap: 24px;
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 24px 28px;
@@ -239,7 +239,7 @@
 }
 
 .posture-pill {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   padding: 6px 12px;
   border-radius: 6px;
@@ -286,7 +286,7 @@
 }
 
 .tab-btn.active {
-  background: #131722;
+  background: var(--bg-surface);
   color: #f87171;
   border-color: rgba(239, 68, 68, 0.3);
   box-shadow: 0 4px 12px rgba(239, 68, 68, 0.1);
@@ -306,7 +306,7 @@
 }
 
 .profile-card {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 24px;
@@ -406,7 +406,7 @@
 .form-group input,
 .form-group textarea,
 .form-group select {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
   padding: 10px 14px;
@@ -423,7 +423,7 @@
 }
 
 .input-disabled {
-  background: #0d0f14 !important;
+  background: var(--bg-surface-deep) !important;
   color: #64748b !important;
   cursor: not-allowed;
 }
@@ -513,7 +513,7 @@
 }
 
 .btn-reset-form {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   padding: 11px 18px;
@@ -525,14 +525,14 @@
 }
 
 .btn-reset-form:hover {
-  background: #283548;
+  background: var(--bg-slate-btn-hover);
 }
 
 /* OAUTH NOTICE */
 .oauth-notice-box {
   display: flex;
   gap: 16px;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(16, 185, 129, 0.25);
   border-radius: 8px;
   padding: 18px;
@@ -553,7 +553,7 @@
 
 /* 2FA CONTROLS */
 .twofa-status-card {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   padding: 16px 18px;
@@ -581,7 +581,7 @@
 }
 
 .btn-toggle-2fa {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #e2e8f0;
   padding: 9px 16px;
@@ -624,7 +624,7 @@
 
 /* API KEY SECTION */
 .api-key-box {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   padding: 18px;
@@ -646,7 +646,7 @@
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.06);
   padding: 10px 14px;
   border-radius: 6px;
@@ -667,7 +667,7 @@
 }
 
 .token-action-btn {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #cbd5e1;
   padding: 7px 10px;
@@ -679,7 +679,7 @@
 }
 
 .token-action-btn:hover {
-  background: #283548;
+  background: var(--bg-slate-btn-hover);
   color: #fff;
 }
 
@@ -704,7 +704,7 @@
 }
 
 .api-usage-snippet {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   padding: 16px;
@@ -721,7 +721,7 @@
   font-family: monospace;
   font-size: 12px;
   color: #cbd5e1;
-  background: #050608;
+  background: var(--bg-surface-deep);
   padding: 12px;
   border-radius: 6px;
   overflow-x: auto;
@@ -756,7 +756,7 @@
   display: flex;
   align-items: center;
   gap: 16px;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   padding: 14px 16px;
@@ -814,7 +814,7 @@
 }
 
 .revoke-btn {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #f87171;
   padding: 6px 12px;
@@ -897,7 +897,7 @@
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 8px;
   padding: 14px 16px;
@@ -935,7 +935,7 @@
 }
 
 .btn-secondary-action {
-  background: #1e293b;
+  background: var(--bg-slate-btn);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: #cbd5e1;
   padding: 7px 14px;
@@ -948,7 +948,7 @@
 }
 
 .btn-secondary-action:hover {
-  background: #283548;
+  background: var(--bg-slate-btn-hover);
   color: #fff;
 }
 
@@ -967,7 +967,7 @@
 
 .avatar-modal-content,
 .twofa-modal-content {
-  background: #131722;
+  background: var(--bg-surface);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 14px;
   width: 100%;
@@ -982,7 +982,7 @@
   justify-content: space-between;
   align-items: center;
   padding: 16px 20px;
-  background: #0d0f14;
+  background: var(--bg-surface-deep);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -1063,7 +1063,7 @@
 }
 
 .preset-avatar-card {
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
   padding: 8px;
@@ -1158,7 +1158,7 @@
   font-family: monospace;
   font-size: 13px;
   color: #34d399;
-  background: #090b0e;
+  background: var(--bg-surface-deep);
   padding: 4px 8px;
   border-radius: 4px;
   border: 1px solid rgba(255, 255, 255, 0.08);

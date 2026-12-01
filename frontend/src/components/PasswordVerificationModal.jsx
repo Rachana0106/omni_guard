@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Lock, KeyRound, Eye, EyeOff, AlertTriangle, ShieldCheck, X, RefreshCw } from "lucide-react";
+import { Lock, KeyRound, Eye, EyeOff, AlertTriangle, X, RefreshCw } from "lucide-react";
 
 export default function PasswordVerificationModal({
   isOpen,
@@ -16,13 +16,13 @@ export default function PasswordVerificationModal({
   const inputRef = useRef(null);
 
   useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) return;
+    const timer = setTimeout(() => {
       setPassword("");
       setShowPassword(false);
-      setTimeout(() => {
-        if (inputRef.current) inputRef.current.focus();
-      }, 100);
-    }
+      if (inputRef.current) inputRef.current.focus();
+    }, 10);
+    return () => clearTimeout(timer);
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -59,12 +59,12 @@ export default function PasswordVerificationModal({
     >
       <div
         style={{
-          backgroundColor: "#111319",
+          backgroundColor: "var(--bg-card)",
           border: "1px solid rgba(214, 45, 45, 0.35)",
           borderRadius: "14px",
           width: "100%",
           maxWidth: "460px",
-          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.8), 0 0 25px rgba(214, 45, 45, 0.15)",
+          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.35), 0 0 25px rgba(214, 45, 45, 0.12)",
           overflow: "hidden",
           animation: "fadeInScale 0.2s ease-out",
         }}
@@ -189,11 +189,11 @@ export default function PasswordVerificationModal({
                 disabled={isLoading}
                 style={{
                   width: "100%",
-                  backgroundColor: "#07080c",
-                  border: error ? "1px solid #ff4444" : "1px solid #292c33",
+                  backgroundColor: "var(--bg-main)",
+                  border: error ? "1px solid #ff4444" : "1px solid var(--border)",
                   borderRadius: "8px",
                   padding: "10px 40px 10px 12px",
-                  color: "#ffffff",
+                  color: "var(--text-primary)",
                   fontSize: "13px",
                   outline: "none",
                   transition: "border-color 0.2s",
@@ -202,7 +202,7 @@ export default function PasswordVerificationModal({
                   if (!error) e.target.style.borderColor = "#d62d2d";
                 }}
                 onBlur={(e) => {
-                  if (!error) e.target.style.borderColor = "#292c33";
+                  if (!error) e.target.style.borderColor = "var(--border)";
                 }}
               />
               <button

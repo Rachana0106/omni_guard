@@ -9,15 +9,15 @@ import {
   FileCode,
   Lock,
   RefreshCw,
-  Sparkles,
   Bot,
-  X,
-  Send,
   CheckCircle,
   Copy,
   FolderLock,
+  FileText,
 } from "lucide-react";
+import { API_BASE, omniFetch } from "../services/api";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import Pagination from "../components/Pagination";
 import "./FileProtection.css";
 
 function FileProtection() {
@@ -26,7 +26,43 @@ function FileProtection() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [isScanning, setIsScanning] = useState(false);
   const [scanResult, setScanResult] = useState(null);
+  const [recentReports, setRecentReports] = useState([]);
+  const [reportPage, setReportPage] = useState(1);
+  const [reportPageSize, setReportPageSize] = useState(10);
+  const [reportTotal, setReportTotal] = useState(0);
+  const [reportTotalPages, setReportTotalPages] = useState(1);
+  const [reportSearch, setReportSearch] = useState("");
   const [actionMessage, setActionMessage] = useState(null);
+
+  const loadRecentReports = async (
+    targetPage = reportPage,
+    targetSize = reportPageSize,
+    targetSearch = reportSearch,
+  ) => {
+    try {
+      const params = new URLSearchParams({
+        scan_type: "file",
+        page: String(targetPage),
+        page_size: String(targetSize),
+      });
+      if (targetSearch.trim()) {
+        params.set("search", targetSearch.trim());
+      }
+      const res = await omniFetch(`/api/reports/scans?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        setRecentReports(data.reports || []);
+        setReportTotal(data.total ?? (data.reports || []).length);
+        setReportTotalPages(data.total_pages || 1);
+      }
+    } catch {
+      // silent fallback
+    }
+  };
+
+  useEffect(() => {
+    Promise.resolve().then(() => loadRecentReports(reportPage, reportPageSize, reportSearch));
+  }, [reportPage, reportPageSize, reportSearch]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
@@ -58,7 +94,7 @@ function FileProtection() {
     try {
       const token = localStorage.getItem("omniToken");
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
-      const res = await fetch("http://localhost:8000/api/telemetry/scan-file", {
+      const res = await fetch(`${API_BASE}/api/telemetry/scan-file`, {
         method: "POST",
         headers,
         body: formData,
@@ -67,6 +103,7 @@ function FileProtection() {
       if (res.ok) {
         const data = await res.json();
         setScanResult(data);
+        loadRecentReports();
       } else {
         throw new Error("File inspection rejected by backend engine.");
       }
@@ -92,7 +129,7 @@ function FileProtection() {
   const handleQuarantine = async () => {
     if (!scanResult) return;
     try {
-      const res = await fetch("http://localhost:8000/api/quarantine/action", {
+      const res = await fetch(`${API_BASE}/api/quarantine/action`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -234,7 +271,7 @@ function FileProtection() {
                 style={{
                   margin: "0 0 6px",
                   fontSize: "16px",
-                  color: "#e2e8f0",
+                  color: "var(--text-primary)",
                 }}
               >
                 Drop executable, script, image, or document to dissect
@@ -243,7 +280,7 @@ function FileProtection() {
                 style={{
                   margin: "0 0 14px",
                   fontSize: "12px",
-                  color: "#64748b",
+                  color: "var(--text-secondary)",
                 }}
               >
                 Supports PE (.exe, .dll), Office (.docx, .xlsm), PDF, Images
@@ -289,12 +326,12 @@ function FileProtection() {
                       marginTop: "4px",
                     }}
                   >
-                    <FileCode size={15} style={{ color: "#94a3b8" }} />
-                    <strong style={{ fontSize: "14px", color: "#fff" }}>
+                    <FileCode size={15} style={{ color: "var(--text-secondary)" }} />
+                    <strong style={{ fontSize: "14px", color: "var(--text-primary)" }}>
                       {scanResult.fileName}
                     </strong>
                   </div>
-                  <small style={{ color: "#64748b", fontSize: "11px" }}>
+                  <small style={{ color: "var(--text-secondary)", fontSize: "11px" }}>
                     {scanResult.fileSize} • {scanResult.fileType}
                   </small>
                 </div>
@@ -303,8 +340,8 @@ function FileProtection() {
               {/* HASH BOX */}
               <div
                 style={{
-                  background: "#090b0e",
-                  border: "1px solid rgba(255,255,255,0.08)",
+                  background: "var(--bg-main)",
+                  border: "1px solid var(--border)",
                   borderRadius: "6px",
                   padding: "10px 12px",
                   margin: "16px 0",
@@ -316,7 +353,7 @@ function FileProtection() {
                 <code
                   style={{
                     fontSize: "12px",
-                    color: "#94a3b8",
+                    color: "var(--text-secondary)",
                     wordBreak: "break-all",
                   }}
                 >
@@ -386,7 +423,7 @@ function FileProtection() {
                 <label
                   style={{
                     fontSize: "11px",
-                    color: "#64748b",
+                    color: "var(--text-secondary)",
                     textTransform: "uppercase",
                     display: "block",
                     marginBottom: "6px",
@@ -396,12 +433,12 @@ function FileProtection() {
                 </label>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
                   {scanResult.suspiciousImports &&
-                  scanResult.suspiciousImports.length > 0 ? (
+                    scanResult.suspiciousImports.length > 0 ? (
                     scanResult.suspiciousImports.map((imp, i) => (
                       <span
                         key={i}
                         style={{
-                          background: "#1c1417",
+                          background: "var(--bg-surface-deep)",
                           border: "1px solid rgba(239,68,68,0.25)",
                           color: "#f87171",
                           fontSize: "11px",
@@ -413,12 +450,80 @@ function FileProtection() {
                       </span>
                     ))
                   ) : (
-                    <span style={{ color: "#64748b", fontSize: "12px" }}>
+                    <span style={{ color: "var(--text-secondary)", fontSize: "12px" }}>
                       None (No malicious imports identified)
                     </span>
                   )}
                 </div>
               </div>
+              {/* EXTENSION / MAGIC-BYTE SPOOFING ALERT */}
+              {scanResult.extension_mismatch && (
+                <div
+                  style={{
+                    marginTop: "14px",
+                    padding: "10px 12px",
+                    borderRadius: "6px",
+                    background: "rgba(239, 68, 68, 0.12)",
+                    border: "1px solid rgba(239, 68, 68, 0.35)",
+                    color: "#fca5a5",
+                    fontSize: "12px",
+                  }}
+                >
+                  <strong>Magic-Byte Spoofing Detected:</strong>{" "}
+                  {scanResult.mismatch_detail || "File extension does not match underlying binary signature."}
+                </div>
+              )}
+
+              {/* EMBEDDED NETWORK INDICATORS */}
+              {((scanResult.embeddedIndicators?.urls?.length > 0) ||
+                (scanResult.embeddedIndicators?.ips?.length > 0)) && (
+                  <div style={{ marginTop: "14px" }}>
+                    <label
+                      style={{
+                        fontSize: "11px",
+                        color: "var(--text-secondary)",
+                        textTransform: "uppercase",
+                        display: "block",
+                        marginBottom: "6px",
+                      }}
+                    >
+                      EMBEDDED NETWORK INDICATORS
+                    </label>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {(scanResult.embeddedIndicators?.ips || []).slice(0, 5).map((ip, i) => (
+                        <span
+                          key={`ip-${i}`}
+                          style={{
+                            background: "var(--bg-surface-deep)",
+                            border: "1px solid rgba(59,130,246,0.3)",
+                            color: "#93c5fd",
+                            fontSize: "11px",
+                            padding: "3px 8px",
+                            borderRadius: "4px",
+                          }}
+                        >
+                          IP: {ip}
+                        </span>
+                      ))}
+                      {(scanResult.embeddedIndicators?.urls || []).slice(0, 5).map((u, i) => (
+                        <span
+                          key={`url-${i}`}
+                          style={{
+                            background: "var(--bg-surface-deep)",
+                            border: "1px solid rgba(245,158,11,0.3)",
+                            color: "#fcd34d",
+                            fontSize: "11px",
+                            padding: "3px 8px",
+                            borderRadius: "4px",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {u}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
             </div>
 
             {/* RIGHT FORENSIC ASSESSMENT & ACTIONS */}
@@ -426,8 +531,63 @@ function FileProtection() {
               <div className="ai-header">
                 <ShieldAlert size={18} className="text-red" />
                 <h3>Static Analysis & Behavioral Assessment</h3>
+                {scanResult.confidence_score !== undefined && (
+                  <span
+                    style={{
+                      marginLeft: "auto",
+                      fontSize: "11px",
+                      padding: "3px 8px",
+                      borderRadius: "4px",
+                      background: "rgba(59,130,246,0.12)",
+                      border: "1px solid rgba(59,130,246,0.3)",
+                      color: "#93c5fd",
+                    }}
+                  >
+                    {scanResult.confidence_level || "MODERATE"} CONFIDENCE ({scanResult.confidence_score}%)
+                  </span>
+                )}
               </div>
               <p className="ai-analysis-text">{scanResult.aiExplanation}</p>
+
+              {scanResult.coverage_score !== undefined && (
+                <div style={{ fontSize: "12px", color: "var(--text-secondary)", marginBottom: "10px" }}>
+                  <strong>Security Score:</strong> {scanResult.security_score !== null && scanResult.security_score !== undefined ? `${scanResult.security_score}/100 (${scanResult.security_grade})` : "Incomplete"} · <strong>Status:</strong> {scanResult.assessment_status} · <strong>Coverage:</strong> {scanResult.coverage_score}%
+                </div>
+              )}
+
+              <details style={{ marginTop: "8px", marginBottom: "12px", background: "var(--bg-surface-subtle)", border: "1px solid var(--border-subtle)", borderRadius: "8px", padding: "10px 12px" }}>
+                <summary style={{ cursor: "pointer", fontSize: "12px", fontWeight: 600, color: "#93c5fd" }}>
+                  Technical Details, Data Sources &amp; Limitations
+                </summary>
+                <div style={{ marginTop: "10px" }}>
+                  {scanResult.unavailable_checks && scanResult.unavailable_checks.length > 0 && (
+                    <div style={{ marginBottom: "8px", fontSize: "11.5px", color: "#fbbf24" }}>
+                      <strong>Unavailable checks:</strong>{" "}
+                      {scanResult.unavailable_checks.map((u) => `${u.check} (${u.reason})`).join("; ")}
+                    </div>
+                  )}
+                  {scanResult.data_sources && scanResult.data_sources.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                      {scanResult.data_sources.map((ds, i) => (
+                        <span
+                          key={i}
+                          title={ds.details}
+                          style={{
+                            fontSize: "11px",
+                            padding: "3px 8px",
+                            borderRadius: "4px",
+                            background: "var(--bg-surface-subtle)",
+                            border: "1px solid var(--border-subtle)",
+                            color: ds.status === "VERIFIED" || ds.status === "CHECKED" ? "#86efac" : "#94a3b8",
+                          }}
+                        >
+                          {ds.source}: {ds.status}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </details>
 
               <div className="threat-mitigation-box">
                 <h4>Recommended Containment Actions</h4>
@@ -444,6 +604,28 @@ function FileProtection() {
               </div>
 
               <div className="action-buttons-row">
+                {scanResult.scan_id && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/reports/scan/${scanResult.scan_id}`)}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      background: "rgba(56, 189, 248, 0.16)",
+                      border: "1px solid rgba(56, 189, 248, 0.45)",
+                      color: "#38bdf8",
+                      borderRadius: "8px",
+                      padding: "9px 14px",
+                      fontSize: "12px",
+                      fontWeight: "600",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <FileText size={14} />
+                    <span>View Report</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn-quarantine"
@@ -494,12 +676,12 @@ function FileProtection() {
         ) : (
           <div
             style={{
-              background: "#0d0f14",
+              background: "var(--bg-surface-deep)",
               border: "1px dashed rgba(255,255,255,0.08)",
               borderRadius: "12px",
               padding: "45px 20px",
               textAlign: "center",
-              color: "#64748b",
+              color: "var(--text-secondary)",
             }}
           >
             <FileSearch
@@ -507,7 +689,7 @@ function FileProtection() {
               style={{ margin: "0 auto 10px", opacity: 0.4 }}
             />
             <h4
-              style={{ color: "#e2e8f0", margin: "0 0 6px", fontSize: "15px" }}
+              style={{ color: "var(--text-primary)", margin: "0 0 6px", fontSize: "15px" }}
             >
               No File Dissected Yet
             </h4>
@@ -521,6 +703,109 @@ function FileProtection() {
               Upload any suspicious executable, Office macro spreadsheet, or
               script to run real-time static byte heuristics.
             </p>
+          </div>
+        )}
+
+        {/* RECENT FILE SCAN REPORTS */}
+        {(recentReports.length > 0 || reportSearch.trim() !== "") && (
+          <div className="file-telemetry-card" style={{ marginTop: "22px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap", marginBottom: "12px" }}>
+              <h4 style={{ margin: 0, fontSize: "14px", color: "var(--text-primary)" }}>
+                Recent File Scan Reports ({reportTotal})
+              </h4>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  value={reportSearch}
+                  onChange={(e) => {
+                    setReportSearch(e.target.value);
+                    setReportPage(1);
+                  }}
+                  placeholder="Search filename, hash, verdict..."
+                  style={{
+                    background: "var(--bg-main, #090b0e)",
+                    border: "1px solid var(--border, rgba(255,255,255,0.12))",
+                    borderRadius: "6px",
+                    padding: "5px 10px",
+                    color: "var(--text-primary, #e2e8f0)",
+                    fontSize: "12px",
+                  }}
+                />
+                <button
+                  type="button"
+                  className="browse-btn"
+                  style={{ padding: "5px 12px", fontSize: "11.5px" }}
+                  onClick={() => navigate("/reports")}
+                >
+                  All Reports
+                </button>
+              </div>
+            </div>
+            {recentReports.length === 0 ? (
+              <div style={{ padding: "20px", textAlign: "center", color: "var(--text-secondary)", fontSize: "12.5px" }}>
+                No file scan reports match your search.
+              </div>
+            ) : (
+            <div style={{ display: "grid", gap: "8px" }}>
+              {recentReports.map((rep) => (
+                <div
+                  key={rep.scan_id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    background: "rgba(255,255,255,0.02)",
+                    border: "1px solid rgba(255,255,255,0.06)",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {rep.target}
+                    </div>
+                    <small style={{ color: "var(--text-secondary)", fontSize: "11px" }}>
+                      {rep.report_id} • {rep.verdict} ({rep.risk_score}/100) •{" "}
+                      {rep.created_at ? new Date(rep.created_at).toLocaleString() : "Recent"}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/reports/scan/${rep.scan_id}`)}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      background: "rgba(56, 189, 248, 0.14)",
+                      border: "1px solid rgba(56, 189, 248, 0.4)",
+                      color: "#38bdf8",
+                      borderRadius: "6px",
+                      padding: "6px 12px",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <FileText size={13} />
+                    <span>View Report</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+            )}
+            <Pagination
+              page={reportPage}
+              pageSize={reportPageSize}
+              total={reportTotal}
+              totalPages={reportTotalPages}
+              onPageChange={(nextPage) => setReportPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setReportPageSize(nextSize);
+                setReportPage(1);
+              }}
+            />
           </div>
         )}
       </div>

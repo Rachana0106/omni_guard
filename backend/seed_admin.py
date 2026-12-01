@@ -23,15 +23,15 @@ from security import hash_password
 
 
 def seed_admin(email: str = None, password: str = None, name: str = None):
-    # Ensure tables exist
-    Base.metadata.create_all(bind=engine)
+    if os.getenv("ENABLE_DEV_AUTO_CREATE", "false").lower() in ("true", "1", "yes") and engine.dialect.name == "sqlite":
+        Base.metadata.create_all(bind=engine)
 
     admin_email = (email or os.getenv("ADMIN_EMAIL") or "admin@omni-guard.local").strip().lower()
-    admin_password = password or os.getenv("ADMIN_PASSWORD") or os.getenv("MASTER_ADMIN_PASSWORD") or "Admin@Omni2026!"
-    admin_name = name or os.getenv("ADMIN_NAME") or "Rachana"
+    admin_password = password or os.getenv("OMNI_ADMIN_INITIAL_PASSWORD") or os.getenv("ADMIN_PASSWORD")
+    admin_name = name or os.getenv("ADMIN_NAME") or "admin"
 
-    if len(admin_password) < 8:
-        print("[ERROR] Administrator password must be at least 8 characters long.")
+    if not admin_password or len(admin_password) < 8:
+        print("[ERROR] Set OMNI_ADMIN_INITIAL_PASSWORD / ADMIN_PASSWORD (min 8 chars) or pass --password.")
         sys.exit(1)
 
     db = SessionLocal()

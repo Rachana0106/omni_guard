@@ -35,15 +35,26 @@ ENV/
 env/
 backend/.venv/
 
-# Databases
+# Databases and backups
 *.db
+*.db.bak
+*.bak
 *.sqlite
 *.sqlite3
 backend/omni_guard.db
 
-# Uploads and temporary generated files
+# Uploads, quarantine, runtime data, logs, and test artifacts
 backend/uploads/*
 !backend/uploads/.gitkeep
+backend/quarantine_samples/
+backend/data/*.json
+omni-agent/config/agent_config.json
+omni-agent/config/settings.json
+omni-agent/logs/
+omni-agent/vault/
+omni-agent/audit_history.json
+junit_test_results.xml
+test_results.xml
 
 # Node / Frontend
 node_modules/

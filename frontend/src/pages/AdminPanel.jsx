@@ -1,11 +1,11 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import Pagination from "../components/Pagination";
 import {
   ShieldAlert,
   Users,
   Server,
-  Activity,
   ArrowLeft,
   Search,
   FileCheck,
@@ -13,10 +13,8 @@ import {
   Mic2,
   Monitor,
   RefreshCw,
-  Sparkles,
   Bot,
   X,
-  Send,
   Power,
   Lock,
   AlertTriangle,
@@ -32,63 +30,45 @@ import {
   KeyRound,
   UserPlus,
   Trash2,
-  Cpu,
-  HardDrive,
   Flame,
-  Radio,
   Eye,
-  EyeOff,
-  LogOut,
 } from "lucide-react";
 import "./AdminPanel.css";
+import { API_BASE } from "../services/api";
 
 const ROLE_PREVIEW_MAP = {
-  "Super Admin": {
-    level: "Level 5 (Root Clearance)",
-    description: "Complete unconstrained platform governance, killswitch, and daemon control.",
+  "Admin": {
+    level: "Unified Administrator",
+    description: "Full platform administration, user management, engine controls, firewall rules, and feedback triage.",
     badgeClass: "super-admin",
     rights: [
-      "Engine Daemon Control (Turn shields ON/OFF)",
-      "IAM Operator & Privilege Management",
-      "Direct Operator Password Rotation",
-      "Emergency SOC Lockdown Authority",
-      "Windows Host Process Termination",
-      "Global Policy & Threshold Tuning",
-      "Cryptographic Audit Trail Export",
+      "Engine & Daemon Control",
+      "User & Role Management",
+      "Emergency Lockdown Authority",
+      "Global Policy & Firewall Rules",
+      "User Feedback Review & Status Management",
+      "Audit Trail Export",
     ],
   },
-  "Incident Responder": {
-    level: "Level 4 (Tactical Clearance)",
-    description: "Emergency containment, isolation, and threat neutralization authority.",
-    badgeClass: "incident-responder",
-    rights: [
-      "Emergency SOC Lockdown Authority",
-      "Quarantine Override & Isolation",
-      "Forensic Deep Analysis",
-      "Autonomous Threat Telemetry & Scans",
-    ],
-  },
-  "Security Analyst": {
-    level: "Level 3 (Operational Clearance)",
-    description: "Day-to-day threat telemetry, link inspections, and artifact triage.",
+  "User": {
+    level: "Standard User",
+    description: "Standard security monitoring, URL/file/voice scanning, and personal profile/feedback access.",
     badgeClass: "security-analyst",
     rights: [
-      "Autonomous Threat Telemetry & Scans",
-      "Inspect Quarantine Vault",
-      "Read Operational Reports",
-    ],
-  },
-  "Compliance Auditor": {
-    level: "Level 2 (Inspection Clearance)",
-    description: "Read-only access to immutable forensic history and SOC governance records.",
-    badgeClass: "compliance-auditor",
-    rights: [
-      "Cryptographic Audit Trail Export",
-      "Read Operational Reports",
-      "Verify Compliance Checklists",
+      "Dashboard & Threat Center Monitoring",
+      "Web, File & Voice Security Scans",
+      "Personal Scan History & Reports",
+      "Profile & Feedback Submission",
     ],
   },
 };
+// Normalize legacy role strings cleanly
+ROLE_PREVIEW_MAP["Super Admin"] = ROLE_PREVIEW_MAP["Admin"];
+ROLE_PREVIEW_MAP["admin"] = ROLE_PREVIEW_MAP["Admin"];
+ROLE_PREVIEW_MAP["Security Analyst"] = ROLE_PREVIEW_MAP["User"];
+ROLE_PREVIEW_MAP["Incident Responder"] = ROLE_PREVIEW_MAP["User"];
+ROLE_PREVIEW_MAP["Compliance Auditor"] = ROLE_PREVIEW_MAP["User"];
+ROLE_PREVIEW_MAP["user"] = ROLE_PREVIEW_MAP["User"];
 
 function AdminPanel() {
   const navigate = useNavigate();
@@ -97,9 +77,9 @@ function AdminPanel() {
   const adminSession = (() => {
     try {
       const stored = sessionStorage.getItem("omniAdminSession");
-      return stored ? JSON.parse(stored) : { name: "Rachana", role: "Super Admin" };
+      return stored ? { ...JSON.parse(stored), name: "admin" } : { name: "admin", role: "Admin" };
     } catch {
-      return { name: "Rachana", role: "Super Admin" };
+      return { name: "admin", role: "Admin" };
     }
   })();
 
@@ -116,6 +96,8 @@ function AdminPanel() {
   });
   const [lockdownActive, setLockdownActive] = useState(false);
   const [governanceLogs, setGovernanceLogs] = useState([]);
+  const [govPage, setGovPage] = useState(1);
+  const [govPageSize, setGovPageSize] = useState(10);
   const [hostProcesses, setHostProcesses] = useState([]);
   const [blockedIps, setBlockedIps] = useState([]);
   const [newBlockIp, setNewBlockIp] = useState("");
@@ -137,10 +119,12 @@ function AdminPanel() {
 
   // Modals States
   const [isAddUserModalOpen, setIsAddUserModalOpen] = useState(false);
-  const [newUserData, setNewUserData] = useState({ name: "", email: "", password: "", role: "Security Analyst", organization: "OMNI Defense" });
+  const [newUserData, setNewUserData] = useState({ name: "", email: "", password: "", role: "User", organization: "OMNI Defense" });
 
   const [selectedUserForRole, setSelectedUserForRole] = useState(null);
-  const [modalRoleSelection, setModalRoleSelection] = useState("Security Analyst");
+  const [modalRoleSelection, setModalRoleSelection] = useState("User");
+  const [feedbackList, setFeedbackList] = useState([]);
+  const [feedbackFilter, setFeedbackFilter] = useState("ALL");
 
   const [selectedUserForPasswordReset, setSelectedUserForPasswordReset] = useState(null);
   const [directNewPassword, setDirectNewPassword] = useState("");
@@ -174,11 +158,11 @@ function AdminPanel() {
     policy_version: "1.0.0",
   });
   const [protectionStatus, setProtectionStatus] = useState(null);
-  const [proxyStatus, setProxyStatus] = useState(null);
+  const [, setProxyStatus] = useState(null);
 
 
   // Central OMNI Copilot Integration
-  const { openCopilot } = useCopilot();
+  useCopilot();
 
   usePageCopilotContext({
     page: "Admin Panel",
@@ -202,7 +186,7 @@ function AdminPanel() {
 
   // Inspected User for Modal 4 (Operator Detail & Telemetry)
   const [inspectedUser, setInspectedUser] = useState(null);
-  const [isInspectingLoading, setIsInspectingLoading] = useState(false);
+  const [, setIsInspectingLoading] = useState(false);
 
   // Secure Header Generator with Admin Token & Identity
   const getAdminHeaders = (extra = {}) => {
@@ -219,7 +203,7 @@ function AdminPanel() {
   const handleInspectUser = async (userId) => {
     setIsInspectingLoading(true);
     try {
-      const res = await fetch(`http://localhost:8000/api/admin/users/${userId}`, {
+      const res = await fetch(`${API_BASE}/api/admin/users/${userId}`, {
         headers: getAdminHeaders(),
       });
       if (res.ok) {
@@ -238,16 +222,25 @@ function AdminPanel() {
   // Load All Admin Data
   const fetchAdminData = async () => {
     try {
-      const [usersRes, enginesRes, auditRes, procRes, firewallRes, policyRes, protRes, proxyRes] = await Promise.all([
-        fetch("http://localhost:8000/api/admin/users", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/admin/engines", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/admin/governance-audit", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/admin/processes", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/admin/firewall", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/admin/security-controls/policy", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/protection/status", { headers: getAdminHeaders() }),
-        fetch("http://localhost:8000/api/proxy/status", { headers: getAdminHeaders() }),
+      const [usersRes, enginesRes, auditRes, procRes, firewallRes, policyRes, protRes, proxyRes, fbRes] = await Promise.all([
+        fetch(`${API_BASE}/api/admin/users`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/engines`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/governance-audit`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/processes`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/firewall`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/security-controls/policy`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/protection/status`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/proxy/status`, { headers: getAdminHeaders() }),
+        fetch(`${API_BASE}/api/admin/feedback`, { headers: getAdminHeaders() }),
       ]);
+      if ([usersRes, enginesRes, auditRes].some((r) => r.status === 401 || r.status === 403)) {
+        window.dispatchEvent(new Event("omniAdminExpired"));
+        return;
+      }
+      if (fbRes.ok) {
+        const fbData = await fbRes.json();
+        setFeedbackList(fbData.feedback || []);
+      }
 
       if (usersRes.ok) {
         const uData = await usersRes.json();
@@ -292,7 +285,7 @@ function AdminPanel() {
 
   const handleUpdateControlPolicy = async (updates) => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/security-controls/policy", {
+      const res = await fetch(`${API_BASE}/api/admin/security-controls/policy`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -314,7 +307,7 @@ function AdminPanel() {
 
 
   useEffect(() => {
-    fetchAdminData();
+    Promise.resolve().then(fetchAdminData);
     const interval = setInterval(fetchAdminData, 7000);
     return () => clearInterval(interval);
   }, []);
@@ -322,6 +315,7 @@ function AdminPanel() {
   // Lock session and return to gate
   const handleLockAdminSession = () => {
     sessionStorage.removeItem("omniAdminSession");
+    sessionStorage.removeItem("omniAdminToken");
     navigate("/dashboard");
   };
 
@@ -334,7 +328,7 @@ function AdminPanel() {
     }));
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/engine/toggle", {
+      const res = await fetch(`${API_BASE}/api/admin/engine/toggle`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ engine_name: engKey, enabled: nextState }),
@@ -352,7 +346,7 @@ function AdminPanel() {
   const handleToggleLockdown = async () => {
     const nextLockdown = !lockdownActive;
     try {
-      const res = await fetch("http://localhost:8000/api/admin/lockdown", {
+      const res = await fetch(`${API_BASE}/api/admin/lockdown`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -378,7 +372,7 @@ function AdminPanel() {
   // Control Desktop Sentinel
   const handleSentinelAction = async (action) => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/sentinel/action", {
+      const res = await fetch(`${API_BASE}/api/admin/sentinel/action`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ action }),
@@ -398,7 +392,7 @@ function AdminPanel() {
     if (!window.confirm(`Are you sure you want to terminate process ${procName} (PID: ${pid})?`)) return;
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/process/kill", {
+      const res = await fetch(`${API_BASE}/api/admin/process/kill`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ pid }),
@@ -418,7 +412,7 @@ function AdminPanel() {
   // Purge System Cache
   const handlePurgeCache = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/system/purge-cache", {
+      const res = await fetch(`${API_BASE}/api/admin/system/purge-cache`, {
         method: "POST",
         headers: getAdminHeaders(),
       });
@@ -432,7 +426,7 @@ function AdminPanel() {
   const handlePurgeVault = async () => {
     if (!window.confirm("Permanently delete all quarantined malware artifacts?")) return;
     try {
-      const res = await fetch("http://localhost:8000/api/admin/system/quarantine-purge", {
+      const res = await fetch(`${API_BASE}/api/admin/system/quarantine-purge`, {
         method: "POST",
         headers: getAdminHeaders(),
       });
@@ -452,7 +446,7 @@ function AdminPanel() {
     }
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/user/create", {
+      const res = await fetch(`${API_BASE}/api/admin/user/create`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(newUserData),
@@ -480,7 +474,7 @@ function AdminPanel() {
     }
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/user/reset-password", {
+      const res = await fetch(`${API_BASE}/api/admin/user/reset-password`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -506,7 +500,7 @@ function AdminPanel() {
     if (!window.confirm(`Permanently delete operator ${user.name} (${user.email})?`)) return;
 
     try {
-      const res = await fetch(`http://localhost:8000/api/admin/user/${user.id}`, {
+      const res = await fetch(`${API_BASE}/api/admin/user/${user.id}`, {
         method: "DELETE",
         headers: getAdminHeaders(),
       });
@@ -526,7 +520,7 @@ function AdminPanel() {
   const handleSaveRole = async () => {
     if (!selectedUserForRole) return;
     try {
-      const res = await fetch("http://localhost:8000/api/admin/user/role", {
+      const res = await fetch(`${API_BASE}/api/admin/user/role`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -550,7 +544,7 @@ function AdminPanel() {
   const handleToggleUserStatus = async (user) => {
     const nextStatus = user.status === "Active" ? "Suspended" : "Active";
     try {
-      const res = await fetch("http://localhost:8000/api/admin/user/status", {
+      const res = await fetch(`${API_BASE}/api/admin/user/status`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -575,7 +569,7 @@ function AdminPanel() {
     if (!newBlockIp.trim()) return;
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/firewall/ip", {
+      const res = await fetch(`${API_BASE}/api/admin/firewall/ip`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -598,7 +592,7 @@ function AdminPanel() {
   // Unblock IP
   const handleUnblockIp = async (ip) => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/firewall/ip", {
+      const res = await fetch(`${API_BASE}/api/admin/firewall/ip`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ ip, action: "unblock" }),
@@ -615,7 +609,7 @@ function AdminPanel() {
   // Save AI Config
   const handleSaveAiConfig = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/admin/ai/config", {
+      const res = await fetch(`${API_BASE}/api/admin/ai/config`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(aiConfig),
@@ -643,7 +637,7 @@ function AdminPanel() {
     }
 
     try {
-      const res = await fetch("http://localhost:8000/api/admin/change-master-password", {
+      const res = await fetch(`${API_BASE}/api/admin/change-master-password`, {
         method: "POST",
         headers: getAdminHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
@@ -654,7 +648,7 @@ function AdminPanel() {
       });
       const data = await res.json();
       if (res.ok) {
-        showToast("Master password synchronized across Hasti, Ridhish, and Rachana.");
+        showToast("Administrator password updated successfully.");
         setCurrentMasterPwd("");
         setNewMasterPwd("");
         setConfirmMasterPwd("");
@@ -689,7 +683,7 @@ function AdminPanel() {
             position: "fixed",
             top: "70px",
             right: "24px",
-            background: "rgba(17, 20, 32, 0.95)",
+            background: "var(--bg-surface)",
             border: "1px solid var(--admin-amber)",
             boxShadow: "0 8px 25px rgba(0,0,0,0.7), 0 0 15px var(--admin-amber-glow)",
             color: "#fff",
@@ -727,7 +721,7 @@ function AdminPanel() {
         <div className="topbar-telemetry-cluster">
           <div className="telemetry-node">
             <span className="heartbeat-dot" />
-            <span style={{ color: "#94a3b8" }}>CONTAINMENT:</span>
+            <span style={{ color: "var(--text-secondary)" }}>CONTAINMENT:</span>
             <strong style={{ color: lockdownActive ? "#ef4444" : "#10b981" }}>
               {lockdownActive ? "LOCKDOWN ARMED" : "NOMINAL"}
             </strong>
@@ -735,7 +729,7 @@ function AdminPanel() {
           <span style={{ color: "rgba(255,255,255,0.15)" }}>•</span>
           <div className="telemetry-node">
             <Clock size={13} color="#f59e0b" />
-            <span style={{ color: "#cbd5e1", fontFamily: "monospace" }}>{currentTime}</span>
+            <span style={{ color: "var(--text-secondary)", fontFamily: "monospace" }}>{currentTime}</span>
           </div>
         </div>
 
@@ -813,24 +807,18 @@ function AdminPanel() {
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
             <KeyRound size={18} color="#f59e0b" />
             <div>
-              <strong style={{ fontSize: "13px", color: "#fff" }}>
+              <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>
                 Root Administrative Authority (Synchronized Clearance)
               </strong>
-              <small style={{ display: "block", fontSize: "11px", color: "#94a3b8" }}>
-                Master Passphrase protects full platform control for the 3 designated Super Admins:
+              <small style={{ display: "block", fontSize: "11px", color: "var(--text-secondary)" }}>
+                Unified Platform Administrator Console:
               </small>
             </div>
           </div>
 
           <div className="super-admin-pill-group">
-            <span className="super-admin-pill" style={{ borderColor: adminSession.name === "Rachana" ? "#f59e0b" : "rgba(255,255,255,0.1)" }}>
-              ★ Rachana (CISO)
-            </span>
-            <span className="super-admin-pill" style={{ borderColor: adminSession.name === "Hasti" ? "#f59e0b" : "rgba(255,255,255,0.1)" }}>
-              ★ Hasti (Operations)
-            </span>
-            <span className="super-admin-pill" style={{ borderColor: adminSession.name === "Ridhish" ? "#f59e0b" : "rgba(255,255,255,0.1)" }}>
-              ★ Ridhish (Architecture)
+            <span className="super-admin-pill" style={{ borderColor: "#f59e0b" }}>
+              ★ admin (Administrator)
             </span>
           </div>
         </div>
@@ -893,7 +881,17 @@ function AdminPanel() {
           onClick={() => setActiveTab("credentials")}
         >
           <KeyRound size={15} />
-          <span>Master Passphrase</span>
+          <span>Admin Passphrase</span>
+        </button>
+
+        <button
+          type="button"
+          className={`admin-tab-btn ${activeTab === "feedback" ? "active" : ""}`}
+          onClick={() => setActiveTab("feedback")}
+        >
+          <FileText size={15} />
+          <span>User Feedback</span>
+          <span className="tab-count-badge">{feedbackList.length}</span>
         </button>
       </nav>
 
@@ -907,10 +905,10 @@ function AdminPanel() {
             {/* Desktop Sentinel & Platform Cleanup Controls */}
             <div className="sentinel-control-panel">
               <div>
-                <strong style={{ fontSize: "14px", color: "#fff", display: "block", marginBottom: "4px" }}>
+                <strong style={{ fontSize: "14px", color: "var(--text-primary)", display: "block", marginBottom: "4px" }}>
                   Desktop Sentinel Floating Avatar Daemon
                 </strong>
-                <p style={{ margin: 0, fontSize: "11.5px", color: "#94a3b8" }}>
+                <p style={{ margin: 0, fontSize: "11.5px", color: "var(--text-secondary)" }}>
                   Autonomous Windows background process supervising user endpoint events and voice greetings.
                 </p>
               </div>
@@ -964,10 +962,10 @@ function AdminPanel() {
             {/* Defense Engines Grid */}
             <div style={{ marginBottom: "24px" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
-                <h3 style={{ margin: 0, fontSize: "15px", color: "#fff" }}>
+                <h3 style={{ margin: 0, fontSize: "15px", color: "var(--text-primary)" }}>
                   Multi-Vector Autonomous Defense Engines
                 </h3>
-                <span style={{ fontSize: "11.5px", color: "#64748b" }}>
+                <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
                   Direct OS Daemon Killswitch Controls
                 </span>
               </div>
@@ -992,7 +990,7 @@ function AdminPanel() {
                     <div className="engine-meta-item"><span>RAM:</span><strong>{engineStates.web?.memory || "42 MB"}</strong></div>
                   </div>
                   <div className="engine-action-footer">
-                    <span style={{ fontSize: "11px", color: "#64748b" }}>Vector: 01 (HTTP/TLS)</span>
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Vector: 01 (HTTP/TLS)</span>
                     <button
                       type="button"
                       className={`engine-toggle-switch ${engineStates.web?.online ? "is-on" : ""}`}
@@ -1023,7 +1021,7 @@ function AdminPanel() {
                     <div className="engine-meta-item"><span>RAM:</span><strong>{engineStates.file?.memory || "68 MB"}</strong></div>
                   </div>
                   <div className="engine-action-footer">
-                    <span style={{ fontSize: "11px", color: "#64748b" }}>Vector: 02 (Binaries)</span>
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Vector: 02 (Binaries)</span>
                     <button
                       type="button"
                       className={`engine-toggle-switch ${engineStates.file?.online ? "is-on" : ""}`}
@@ -1054,7 +1052,7 @@ function AdminPanel() {
                     <div className="engine-meta-item"><span>RAM:</span><strong>{engineStates.voice?.memory || "55 MB"}</strong></div>
                   </div>
                   <div className="engine-action-footer">
-                    <span style={{ fontSize: "11px", color: "#64748b" }}>Vector: 03 (Audio/Call)</span>
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Vector: 03 (Audio/Call)</span>
                     <button
                       type="button"
                       className={`engine-toggle-switch ${engineStates.voice?.online ? "is-on" : ""}`}
@@ -1085,7 +1083,7 @@ function AdminPanel() {
                     <div className="engine-meta-item"><span>RAM:</span><strong>{engineStates.endpoint?.memory || "31 MB"}</strong></div>
                   </div>
                   <div className="engine-action-footer">
-                    <span style={{ fontSize: "11px", color: "#64748b" }}>Vector: 04 (psutil)</span>
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Vector: 04 (psutil)</span>
                     <button
                       type="button"
                       className={`engine-toggle-switch ${engineStates.endpoint?.online ? "is-on" : ""}`}
@@ -1103,10 +1101,10 @@ function AdminPanel() {
             <div className="iam-section-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
                 <div>
-                  <h3 style={{ margin: "0 0 4px 0", fontSize: "15px", color: "#fff" }}>
+                  <h3 style={{ margin: "0 0 4px 0", fontSize: "15px", color: "var(--text-primary)" }}>
                     Live Windows Host Process Integrity & Task Killswitch
                   </h3>
-                  <small style={{ color: "#64748b" }}>
+                  <small style={{ color: "var(--text-secondary)" }}>
                     Real-time psutil process enumeration. Super Admins can terminate rogue or suspicious background tasks directly.
                   </small>
                 </div>
@@ -1114,9 +1112,9 @@ function AdminPanel() {
                   type="button"
                   onClick={fetchAdminData}
                   style={{
-                    background: "#090b10",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#cbd5e1",
+                    background: "var(--bg-surface-deep)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
                     padding: "6px 12px",
                     borderRadius: "6px",
                     fontSize: "11.5px",
@@ -1149,10 +1147,10 @@ function AdminPanel() {
                     {hostProcesses.slice(0, 15).map((proc) => (
                       <tr key={proc.pid}>
                         <td style={{ fontFamily: "monospace", color: "#fbbf24", fontWeight: "700" }}>{proc.pid}</td>
-                        <td><strong style={{ color: "#fff" }}>{proc.name}</strong></td>
+                        <td><strong style={{ color: "var(--text-primary)" }}>{proc.name}</strong></td>
                         <td style={{ color: "#38bdf8" }}>{proc.cpu}</td>
-                        <td style={{ color: "#cbd5e1" }}>{proc.memory}</td>
-                        <td style={{ color: "#94a3b8" }}>{proc.status}</td>
+                        <td style={{ color: "var(--text-secondary)" }}>{proc.memory}</td>
+                        <td style={{ color: "var(--text-secondary)" }}>{proc.status}</td>
                         <td>
                           <span
                             style={{
@@ -1168,7 +1166,7 @@ function AdminPanel() {
                             {proc.verdict}
                           </span>
                         </td>
-                        <td style={{ color: "#64748b", maxWidth: "250px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={proc.path}>
+                        <td style={{ color: "var(--text-secondary)", maxWidth: "250px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={proc.path}>
                           {proc.path}
                         </td>
                         <td>
@@ -1201,7 +1199,7 @@ function AdminPanel() {
                 <Users size={18} color="#f59e0b" />
                 <div>
                   <h3>Identity Governance & Operator Management</h3>
-                  <small style={{ color: "#64748b" }}>
+                  <small style={{ color: "var(--text-secondary)" }}>
                     Provision accounts, assign clearance roles, and directly rotate credentials.
                   </small>
                 </div>
@@ -1224,9 +1222,9 @@ function AdminPanel() {
                   value={roleFilter}
                   onChange={(e) => setRoleFilter(e.target.value)}
                   style={{
-                    background: "#07080c",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#e2e8f0",
+                    background: "var(--bg-surface-deep)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
                     padding: "7px 12px",
                     borderRadius: "8px",
                     fontSize: "12px",
@@ -1234,10 +1232,8 @@ function AdminPanel() {
                   }}
                 >
                   <option value="ALL">All Roles ({usersList.length})</option>
-                  <option value="Super Admin">Super Admin</option>
-                  <option value="Incident Responder">Incident Responder</option>
-                  <option value="Security Analyst">Security Analyst</option>
-                  <option value="Compliance Auditor">Compliance Auditor</option>
+                  <option value="Admin">Admin</option>
+                  <option value="User">User</option>
                 </select>
 
                 {/* Add Operator Button */}
@@ -1246,7 +1242,7 @@ function AdminPanel() {
                   onClick={() => setIsAddUserModalOpen(true)}
                   style={{
                     background: "linear-gradient(135deg, #f59e0b, #d97706)",
-                    color: "#07080c",
+                    color: "var(--bg-surface-deep)",
                     fontWeight: "700",
                     border: "none",
                     padding: "8px 16px",
@@ -1280,15 +1276,15 @@ function AdminPanel() {
                 <tbody>
                   {filteredUsers.map((u) => {
                     const roleConfig = ROLE_PREVIEW_MAP[u.role] || ROLE_PREVIEW_MAP["Security Analyst"];
-                    const isCoreAdmin = ["hasti", "ridhish", "rachana"].some((a) => u.name?.toLowerCase().includes(a));
+                    const isCoreAdmin = (u.email || "").toLowerCase() === "admin@omni-guard.local" || (u.name || "").toLowerCase() === "admin";
                     return (
                       <tr key={u.id}>
                         <td>
                           <div className="user-identity-cell">
                             <div className="user-cell-avatar">{u.name ? u.name.charAt(0).toUpperCase() : "O"}</div>
                             <div>
-                              <strong style={{ color: "#fff", display: "block" }}>{u.name || "Operator"}</strong>
-                              <small style={{ color: "#64748b", fontSize: "11px" }}>{u.email}</small>
+                              <strong style={{ color: "var(--text-primary)", display: "block" }}>{u.name || "Operator"}</strong>
+                              <small style={{ color: "var(--text-secondary)", fontSize: "11px" }}>{u.email}</small>
                             </div>
                           </div>
                         </td>
@@ -1308,7 +1304,7 @@ function AdminPanel() {
                             </span>
                           </div>
                         </td>
-                        <td style={{ color: "#94a3b8" }}>{u.provider}</td>
+                        <td style={{ color: "var(--text-secondary)" }}>{u.provider}</td>
                         <td>
                           <span
                             style={{
@@ -1402,7 +1398,7 @@ function AdminPanel() {
               <h3 style={{ margin: "0 0 4px 0", fontSize: "16px", color: "#fff" }}>
                 AI Core Brain Engine & Model Governance
               </h3>
-              <p style={{ margin: 0, fontSize: "12px", color: "#64748b" }}>
+              <p style={{ margin: 0, fontSize: "12px", color: "var(--text-secondary)" }}>
                 Select LLM inference engines, tune neural temperature, and adjust heuristic sensitivity.
               </p>
             </div>
@@ -1457,7 +1453,7 @@ function AdminPanel() {
                 onClick={handleSaveAiConfig}
                 style={{
                   background: "linear-gradient(135deg, #f59e0b, #d97706)",
-                  color: "#07080c",
+                  color: "var(--bg-surface-deep)",
                   fontWeight: "700",
                   border: "none",
                   padding: "10px 22px",
@@ -1486,7 +1482,7 @@ function AdminPanel() {
                 <h3 style={{ margin: "0 0 4px 0", fontSize: "16px", color: "#fff" }}>
                   Network Firewall & IP Blocklist Manager
                 </h3>
-                <small style={{ color: "#64748b" }}>
+                <small style={{ color: "var(--text-secondary)" }}>
                   Autonomous edge firewall blocks malicious IP addresses and CIDR subnets at the network socket layer.
                 </small>
               </div>
@@ -1500,7 +1496,7 @@ function AdminPanel() {
                   onChange={(e) => setNewBlockIp(e.target.value)}
                   style={{
                     flex: 1,
-                    background: "#07080c",
+                    background: "var(--bg-surface-deep)",
                     border: "1px solid rgba(255,255,255,0.15)",
                     borderRadius: "6px",
                     padding: "9px 12px",
@@ -1517,7 +1513,7 @@ function AdminPanel() {
                   onChange={(e) => setNewBlockReason(e.target.value)}
                   style={{
                     flex: 1,
-                    background: "#07080c",
+                    background: "var(--bg-surface-deep)",
                     border: "1px solid rgba(255,255,255,0.15)",
                     borderRadius: "6px",
                     padding: "9px 12px",
@@ -1562,8 +1558,8 @@ function AdminPanel() {
                     {blockedIps.map((b, idx) => (
                       <tr key={idx}>
                         <td style={{ fontFamily: "monospace", color: "#f87171", fontWeight: "700" }}>{b.ip}</td>
-                        <td style={{ color: "#e2e8f0" }}>{b.reason}</td>
-                        <td style={{ color: "#64748b" }}>{b.blocked_at}</td>
+                        <td style={{ color: "var(--text-primary)" }}>{b.reason}</td>
+                        <td style={{ color: "var(--text-secondary)" }}>{b.blocked_at}</td>
                         <td>
                           <button
                             type="button"
@@ -1591,9 +1587,9 @@ function AdminPanel() {
             {/* Threshold and Security Sliders */}
             <div className="iam-section-card">
               <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "20px" }}>
-                <div style={{ background: "#090b10", padding: "16px", borderRadius: "8px" }}>
+                <div style={{ background: "var(--bg-surface-deep)", padding: "16px", borderRadius: "8px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "8px" }}>
-                    <strong style={{ fontSize: "13px", color: "#fff" }}>Quarantine Sensitivity Threshold</strong>
+                    <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>Quarantine Sensitivity Threshold</strong>
                     <span style={{ color: "#f59e0b", fontWeight: "700" }}>{policies.autoQuarantineThreshold}%</span>
                   </div>
                   <input
@@ -1606,10 +1602,10 @@ function AdminPanel() {
                   />
                 </div>
 
-                <div style={{ background: "#090b10", padding: "16px", borderRadius: "8px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div style={{ background: "var(--bg-surface-deep)", padding: "16px", borderRadius: "8px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <div>
-                    <strong style={{ fontSize: "13px", color: "#fff", display: "block" }}>Strict TLS 1.3 Encryption</strong>
-                    <small style={{ color: "#64748b" }}>Blocks legacy SSL/TLS ciphers</small>
+                    <strong style={{ fontSize: "13px", color: "var(--text-primary)", display: "block" }}>Strict TLS 1.3 Encryption</strong>
+                    <small style={{ color: "var(--text-secondary)" }}>Blocks legacy SSL/TLS ciphers</small>
                   </div>
                   <button
                     type="button"
@@ -1638,7 +1634,7 @@ function AdminPanel() {
                   <h3 style={{ margin: "0 0 4px 0", fontSize: "16px", color: "#fff" }}>
                     System Protection & Network Proxy Governance
                   </h3>
-                  <small style={{ color: "#64748b" }}>
+                  <small style={{ color: "var(--text-secondary)" }}>
                     Defines whether operational users and security analysts may toggle host firewall filters and network proxy services.
                   </small>
                 </div>
@@ -1659,9 +1655,9 @@ function AdminPanel() {
 
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "16px", marginBottom: "20px" }}>
                 {/* Policy 1: User Toggle of System Protection */}
-                <div style={{ background: "#090b10", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <div style={{ background: "var(--bg-surface-deep)", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                    <strong style={{ fontSize: "13px", color: "#fff" }}>User System Protection Toggle</strong>
+                    <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>User System Protection Toggle</strong>
                     <button
                       type="button"
                       onClick={() =>
@@ -1687,15 +1683,15 @@ function AdminPanel() {
                       {controlPolicy.protection_user_toggle_allowed ? "ALLOWED" : "BLOCKED"}
                     </button>
                   </div>
-                  <small style={{ color: "#64748b", display: "block", lineHeight: "1.4" }}>
+                  <small style={{ color: "var(--text-secondary)", display: "block", lineHeight: "1.4" }}>
                     When BLOCKED, regular operators cannot turn OFF or ON the host firewall filter from Dashboard or Settings.
                   </small>
                 </div>
 
                 {/* Policy 2: User Toggle of Network Proxy */}
-                <div style={{ background: "#090b10", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <div style={{ background: "var(--bg-surface-deep)", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                    <strong style={{ fontSize: "13px", color: "#fff" }}>User Network Proxy Toggle</strong>
+                    <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>User Network Proxy Toggle</strong>
                     <button
                       type="button"
                       onClick={() =>
@@ -1721,15 +1717,15 @@ function AdminPanel() {
                       {controlPolicy.proxy_user_toggle_allowed ? "ALLOWED" : "BLOCKED"}
                     </button>
                   </div>
-                  <small style={{ color: "#64748b", display: "block", lineHeight: "1.4" }}>
+                  <small style={{ color: "var(--text-secondary)", display: "block", lineHeight: "1.4" }}>
                     When BLOCKED, operators cannot stop or start the local security proxy daemon.
                   </small>
                 </div>
 
                 {/* Policy 3: Anti-SSRF Enforcement */}
-                <div style={{ background: "#090b10", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
+                <div style={{ background: "var(--bg-surface-deep)", padding: "16px", borderRadius: "8px", border: "1px solid rgba(255,255,255,0.05)" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                    <strong style={{ fontSize: "13px", color: "#fff" }}>Strict Anti-SSRF Filter</strong>
+                    <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>Strict Anti-SSRF Filter</strong>
                     <button
                       type="button"
                       onClick={() =>
@@ -1755,7 +1751,7 @@ function AdminPanel() {
                       {controlPolicy.ssrf_protection_enabled ? "ENFORCED" : "OFF"}
                     </button>
                   </div>
-                  <small style={{ color: "#64748b", display: "block", lineHeight: "1.4" }}>
+                  <small style={{ color: "var(--text-secondary)", display: "block", lineHeight: "1.4" }}>
                     Blocks requests targeting internal RFC 1918 subnets (10/8, 172.16/12, 192.168/16) and cloud metadata.
                   </small>
                 </div>
@@ -1764,7 +1760,7 @@ function AdminPanel() {
               {/* Live Integration Status Overview */}
               <div
                 style={{
-                  background: "#07080c",
+                  background: "var(--bg-surface-deep)",
                   padding: "14px",
                   borderRadius: "8px",
                   border: "1px solid rgba(255,255,255,0.07)",
@@ -1787,7 +1783,7 @@ function AdminPanel() {
                       {protectionStatus?.elevation || "Standard User"}
                     </strong>
                   </div>
-                  <div style={{ fontSize: "11px", color: "#64748b" }}>
+                  <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
                     Proxy Binding: <span style={{ color: "#38bdf8", fontFamily: "monospace" }}>127.0.0.1:{controlPolicy.proxy_port || 8899}</span> (Loopback Restricted)
                   </div>
                 </div>
@@ -1833,7 +1829,7 @@ function AdminPanel() {
                 <h3 style={{ margin: "0 0 4px 0", fontSize: "16px", color: "#fff" }}>
                   Cryptographic Forensic Audit Trail
                 </h3>
-                <small style={{ color: "#64748b" }}>
+                <small style={{ color: "var(--text-secondary)" }}>
                   Immutable chronological record of administrative actions, process killswitches, and role alterations.
                 </small>
               </div>
@@ -1883,20 +1879,33 @@ function AdminPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {governanceLogs.map((log) => (
+                  {governanceLogs
+                    .slice((govPage - 1) * govPageSize, govPage * govPageSize)
+                    .map((log) => (
                     <tr key={log.id}>
-                      <td style={{ fontFamily: "monospace", color: "#94a3b8" }}>{log.id}</td>
+                      <td style={{ fontFamily: "monospace", color: "var(--text-secondary)" }}>{log.id}</td>
                       <td><span className={`severity-pill ${log.severity}`}>{log.severity}</span></td>
                       <td style={{ fontWeight: "700", color: "#fff" }}>{log.action}</td>
                       <td style={{ color: "#38bdf8" }}>{log.actor}</td>
-                      <td style={{ color: "#e2e8f0" }}>{log.target}</td>
-                      <td style={{ color: "#94a3b8", maxWidth: "300px" }}>{log.details}</td>
-                      <td style={{ color: "#64748b", whiteSpace: "nowrap" }}>{log.timestamp}</td>
+                      <td style={{ color: "var(--text-primary)" }}>{log.target}</td>
+                      <td style={{ color: "var(--text-secondary)", maxWidth: "300px" }}>{log.details}</td>
+                      <td style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>{log.timestamp}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+            <Pagination
+              page={govPage}
+              pageSize={govPageSize}
+              total={governanceLogs.length}
+              totalPages={Math.max(1, Math.ceil(governanceLogs.length / govPageSize))}
+              onPageChange={(nextPage) => setGovPage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setGovPageSize(nextSize);
+                setGovPage(1);
+              }}
+            />
           </section>
         )}
 
@@ -1909,8 +1918,8 @@ function AdminPanel() {
               <h3 style={{ margin: "0 0 6px 0", fontSize: "16px", color: "#fff" }}>
                 Rotate Master Administrator Password
               </h3>
-              <p style={{ margin: 0, fontSize: "12px", color: "#94a3b8" }}>
-                Updating this master passphrase synchronizes credentials simultaneously for all 3 Super Admins (<strong>Hasti</strong>, <strong>Ridhish</strong>, and <strong>Rachana</strong>).
+              <p style={{ margin: 0, fontSize: "12px", color: "var(--text-secondary)" }}>
+                Rotate the password for the consolidated <strong>admin</strong> account.
               </p>
             </div>
 
@@ -1950,7 +1959,7 @@ function AdminPanel() {
                 style={{
                   width: "100%",
                   background: "linear-gradient(135deg, #f59e0b, #d97706)",
-                  color: "#07080c",
+                  color: "var(--bg-surface-deep)",
                   fontWeight: "700",
                   border: "none",
                   padding: "12px",
@@ -1968,6 +1977,103 @@ function AdminPanel() {
                 <span>Synchronize New Master Password Across All 3 Admins</span>
               </button>
             </form>
+          </section>
+        )}
+
+        {/* =========================================================
+            TAB 7: USER FEEDBACK TRIAGE
+        ========================================================= */}
+        {activeTab === "feedback" && (
+          <section className="admin-panel-card">
+            <div className="iam-toolbar" style={{ marginBottom: "16px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+              <div>
+                <h3 style={{ margin: 0, color: "var(--text-primary)" }}>Submitted User Feedback ({feedbackList.length})</h3>
+                <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>
+                  Review feedback submitted from User Profiles and track resolution status.
+                </p>
+              </div>
+              <select
+                value={feedbackFilter}
+                onChange={(e) => setFeedbackFilter(e.target.value)}
+                className="role-select-box"
+                style={{ width: "auto", minWidth: "160px", margin: 0 }}
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="Pending">Pending</option>
+                <option value="Reviewed">Reviewed</option>
+                <option value="Resolved">Resolved</option>
+              </select>
+            </div>
+
+            {feedbackList.filter((f) => feedbackFilter === "ALL" || f.status === feedbackFilter).length === 0 ? (
+              <p style={{ color: "var(--text-secondary)", fontSize: "13px" }}>
+                No feedback entries match the current filter.
+              </p>
+            ) : (
+              <div style={{ display: "grid", gap: "12px" }}>
+                {feedbackList
+                  .filter((f) => feedbackFilter === "ALL" || f.status === feedbackFilter)
+                  .map((fb) => (
+                    <div
+                      key={fb.id}
+                      style={{
+                        background: "var(--bg-surface-deep)",
+                        border: "1px solid var(--border-subtle)",
+                        borderRadius: "10px",
+                        padding: "14px 16px",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: "14px",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: "240px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                          <strong style={{ color: "var(--text-primary)", fontSize: "14px" }}>{fb.subject}</strong>
+                          <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>({fb.category})</span>
+                          {fb.rating && <span style={{ fontSize: "11px", color: "#f59e0b" }}>{fb.rating}/5 ★</span>}
+                        </div>
+                        <small style={{ color: "var(--text-secondary)", fontSize: "11.5px", display: "block", marginTop: "3px" }}>
+                          From: {fb.user_name} ({fb.user_email}) • {new Date(fb.created_at).toLocaleString()}
+                        </small>
+                        <p style={{ margin: "8px 0 0", fontSize: "13px", color: "var(--text-primary)" }}>{fb.message}</p>
+                      </div>
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        {["Pending", "Reviewed", "Resolved"].map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={async () => {
+                              const res = await fetch(`${API_BASE}/api/admin/feedback/${fb.id}`, {
+                                method: "PATCH",
+                                headers: getAdminHeaders({ "Content-Type": "application/json" }),
+                                body: JSON.stringify({ status: st }),
+                              });
+                              if (res.ok) {
+                                showToast(`Feedback ${fb.id} marked as ${st}.`);
+                                fetchAdminData();
+                              }
+                            }}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: "6px",
+                              fontSize: "11.5px",
+                              cursor: "pointer",
+                              border: "1px solid var(--border-subtle)",
+                              background: fb.status === st ? "#2563eb" : "var(--bg-surface)",
+                              color: fb.status === st ? "#fff" : "var(--text-primary)",
+                              fontWeight: fb.status === st ? 700 : 500,
+                            }}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
           </section>
         )}
       </main>
@@ -2023,15 +2129,13 @@ function AdminPanel() {
                   value={newUserData.role}
                   onChange={(e) => setNewUserData((prev) => ({ ...prev, role: e.target.value }))}
                 >
-                  <option value="Security Analyst">Security Analyst (Level 3 Operational)</option>
-                  <option value="Incident Responder">Incident Responder (Level 4 Containment)</option>
-                  <option value="Compliance Auditor">Compliance Auditor (Level 2 Inspection)</option>
-                  <option value="Super Admin">Super Admin (Level 5 Root Governance)</option>
+                  <option value="User">User (Standard Access)</option>
+                  <option value="Admin">Admin (Authorized Accounts Only)</option>
                 </select>
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "20px" }}>
-                <button type="button" onClick={() => setIsAddUserModalOpen(false)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "#94a3b8", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
+                <button type="button" onClick={() => setIsAddUserModalOpen(false)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "var(--text-secondary)", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
                   Cancel
                 </button>
                 <button type="submit" style={{ background: "linear-gradient(135deg, #f59e0b, #d97706)", color: "#000", fontWeight: "700", border: "none", padding: "8px 18px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
@@ -2054,7 +2158,7 @@ function AdminPanel() {
               <button type="button" className="modal-close-btn" onClick={() => setSelectedUserForPasswordReset(null)}><X size={18} /></button>
             </div>
 
-            <p style={{ fontSize: "12.5px", color: "#94a3b8", marginBottom: "16px" }}>
+            <p style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginBottom: "16px" }}>
               Reset password for <strong>{selectedUserForPasswordReset.name}</strong> ({selectedUserForPasswordReset.email}).
             </p>
 
@@ -2071,7 +2175,7 @@ function AdminPanel() {
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "20px" }}>
-                <button type="button" onClick={() => setSelectedUserForPasswordReset(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "#94a3b8", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
+                <button type="button" onClick={() => setSelectedUserForPasswordReset(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "var(--text-secondary)", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
                   Cancel
                 </button>
                 <button type="submit" style={{ background: "#38bdf8", color: "#000", fontWeight: "700", border: "none", padding: "8px 18px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
@@ -2095,8 +2199,8 @@ function AdminPanel() {
             </div>
 
             <div style={{ marginBottom: "16px" }}>
-              <strong style={{ fontSize: "14px", color: "#fff" }}>{selectedUserForRole.name}</strong>{" "}
-              <span style={{ color: "#64748b", fontSize: "12px" }}>({selectedUserForRole.email})</span>
+              <strong style={{ fontSize: "14px", color: "var(--text-primary)" }}>{selectedUserForRole.name}</strong>{" "}
+              <span style={{ color: "var(--text-secondary)", fontSize: "12px" }}>({selectedUserForRole.email})</span>
             </div>
 
             <select
@@ -2104,10 +2208,8 @@ function AdminPanel() {
               value={modalRoleSelection}
               onChange={(e) => setModalRoleSelection(e.target.value)}
             >
-              <option value="Super Admin">Super Admin (Level 5 Root Governance)</option>
-              <option value="Incident Responder">Incident Responder (Level 4 Containment)</option>
-              <option value="Security Analyst">Security Analyst (Level 3 Operational)</option>
-              <option value="Compliance Auditor">Compliance Auditor (Level 2 Inspection)</option>
+              <option value="User">User (Standard Access)</option>
+              <option value="Admin">Admin (Authorized Accounts Only)</option>
             </select>
 
             <div className="rights-preview-list">
@@ -2120,7 +2222,7 @@ function AdminPanel() {
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px" }}>
-              <button type="button" onClick={() => setSelectedUserForRole(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "#94a3b8", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
+              <button type="button" onClick={() => setSelectedUserForRole(null)} style={{ background: "transparent", border: "1px solid rgba(255,255,255,0.15)", color: "var(--text-secondary)", padding: "8px 16px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
                 Cancel
               </button>
               <button type="button" onClick={handleSaveRole} style={{ background: "linear-gradient(135deg, #f59e0b, #d97706)", color: "#000", fontWeight: "700", border: "none", padding: "8px 18px", borderRadius: "6px", fontSize: "12px", cursor: "pointer" }}>
@@ -2153,39 +2255,39 @@ function AdminPanel() {
                     {inspectedUser.account_status}
                   </span>
                 </div>
-                <p style={{ margin: "2px 0 0", fontSize: "12px", color: "#94a3b8" }}>{inspectedUser.email} • ID #{inspectedUser.id}</p>
+                <p style={{ margin: "2px 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>{inspectedUser.email} • ID #{inspectedUser.id}</p>
               </div>
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "12px", marginBottom: "18px", fontSize: "12px" }}>
               <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
-                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Assigned Role / Clearance</span>
+                <span style={{ color: "var(--text-secondary)", display: "block", fontSize: "11px", marginBottom: "2px" }}>Assigned Role / Clearance</span>
                 <span style={{ color: "#f59e0b", fontWeight: "600" }}>{inspectedUser.role}</span>
               </div>
               <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
-                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Organization / Squadron</span>
-                <span style={{ color: "#e2e8f0" }}>{inspectedUser.organization || "OMNI Defense"}</span>
+                <span style={{ color: "var(--text-secondary)", display: "block", fontSize: "11px", marginBottom: "2px" }}>Organization / Squadron</span>
+                <span style={{ color: "var(--text-primary)" }}>{inspectedUser.organization || "OMNI Defense"}</span>
               </div>
               <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
-                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Enrolled Timestamp</span>
-                <span style={{ color: "#e2e8f0" }}>{inspectedUser.created_at ? new Date(inspectedUser.created_at).toLocaleString() : "Initial deployment"}</span>
+                <span style={{ color: "var(--text-secondary)", display: "block", fontSize: "11px", marginBottom: "2px" }}>Enrolled Timestamp</span>
+                <span style={{ color: "var(--text-primary)" }}>{inspectedUser.created_at ? new Date(inspectedUser.created_at).toLocaleString() : "Initial deployment"}</span>
               </div>
               <div style={{ background: "rgba(0,0,0,0.25)", padding: "10px", borderRadius: "6px", border: "1px solid rgba(255,255,255,0.05)" }}>
-                <span style={{ color: "#64748b", display: "block", fontSize: "11px", marginBottom: "2px" }}>Last Authenticated Session</span>
-                <span style={{ color: "#e2e8f0" }}>{inspectedUser.last_login_at ? new Date(inspectedUser.last_login_at).toLocaleString() : "Never"}</span>
+                <span style={{ color: "var(--text-secondary)", display: "block", fontSize: "11px", marginBottom: "2px" }}>Last Authenticated Session</span>
+                <span style={{ color: "var(--text-primary)" }}>{inspectedUser.last_login_at ? new Date(inspectedUser.last_login_at).toLocaleString() : "Never"}</span>
               </div>
             </div>
 
             <div style={{ marginBottom: "16px" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                <h5 style={{ margin: 0, fontSize: "12.5px", color: "#e2e8f0", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                <h5 style={{ margin: 0, fontSize: "12.5px", color: "var(--text-primary)", textTransform: "uppercase", letterSpacing: "0.5px" }}>
                   Isolated Threat Scans ({inspectedUser.total_scans || 0})
                 </h5>
-                <span style={{ fontSize: "11px", color: "#64748b" }}>User-Owned Records Only</span>
+                <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>User-Owned Records Only</span>
               </div>
 
               {(!inspectedUser.recent_scans || inspectedUser.recent_scans.length === 0) ? (
-                <div style={{ padding: "16px", textAlign: "center", background: "rgba(0,0,0,0.2)", borderRadius: "6px", border: "1px dashed rgba(255,255,255,0.1)", color: "#64748b", fontSize: "12px" }}>
+                <div style={{ padding: "16px", textAlign: "center", background: "rgba(0,0,0,0.2)", borderRadius: "6px", border: "1px dashed rgba(255,255,255,0.1)", color: "var(--text-secondary)", fontSize: "12px" }}>
                   No security scans performed yet by this operator.
                 </div>
               ) : (
@@ -2193,14 +2295,14 @@ function AdminPanel() {
                   {inspectedUser.recent_scans.map((scan) => (
                     <div key={scan.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", background: "rgba(255,255,255,0.02)", borderRadius: "4px", fontSize: "11.5px", borderLeft: `3px solid ${scan.risk_score >= 70 ? "#ef4444" : scan.risk_score >= 30 ? "#f59e0b" : "#10b981"}` }}>
                       <div>
-                        <span style={{ color: "#e2e8f0", fontWeight: "600", marginRight: "6px" }}>[{scan.type.toUpperCase()}]</span>
-                        <span style={{ color: "#94a3b8" }}>{scan.target?.substring(0, 32)}{scan.target?.length > 32 ? "..." : ""}</span>
+                        <span style={{ color: "var(--text-primary)", fontWeight: "600", marginRight: "6px" }}>[{scan.type.toUpperCase()}]</span>
+                        <span style={{ color: "var(--text-secondary)" }}>{scan.target?.substring(0, 32)}{scan.target?.length > 32 ? "..." : ""}</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                         <span style={{ color: scan.risk_score >= 70 ? "#ef4444" : scan.risk_score >= 30 ? "#f59e0b" : "#10b981", fontWeight: "700" }}>
                           Score: {scan.risk_score}
                         </span>
-                        <span style={{ color: "#64748b", fontSize: "10px" }}>{new Date(scan.created_at).toLocaleDateString()}</span>
+                        <span style={{ color: "var(--text-secondary)", fontSize: "10px" }}>{new Date(scan.created_at).toLocaleDateString()}</span>
                       </div>
                     </div>
                   ))}

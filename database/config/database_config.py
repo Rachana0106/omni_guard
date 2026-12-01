@@ -73,12 +73,23 @@ if STRICT_POSTGRES_MODE and not DATABASE_URL.startswith("postgresql"):
 # -----------------------------------------------------------------------------
 # Engine Creation with Production-Ready Pool Settings
 # -----------------------------------------------------------------------------
+def _mask_db_url(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if parsed.password:
+            netloc = parsed.netloc.replace(f":{parsed.password}@", ":***@")
+            return parsed._replace(netloc=netloc).geturl()
+    except Exception:
+        pass
+    return url.split("@")[-1] if "@" in url else url
+
+
 engine_kwargs = {}
 if DATABASE_URL.startswith("sqlite"):
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
-    pool_size = int(os.getenv("DB_POOL_SIZE", "15"))
-    max_overflow = int(os.getenv("DB_MAX_OVERFLOW", "25"))
+    pool_size = int(os.getenv("DB_POOL_SIZE", "5"))
+    max_overflow = int(os.getenv("DB_MAX_OVERFLOW", "10"))
     pool_timeout = int(os.getenv("DB_POOL_TIMEOUT", "30"))
     pool_recycle = int(os.getenv("DB_POOL_RECYCLE", "1800"))
     pool_pre_ping = os.getenv("DB_POOL_PRE_PING", "true").lower() in ("true", "1", "yes")
@@ -89,15 +100,20 @@ else:
     engine_kwargs["pool_recycle"] = pool_recycle
     engine_kwargs["pool_pre_ping"] = pool_pre_ping
 
+    # Supabase PgBouncer Transaction Pooler (port 6543) requires disabling prepared statements on psycopg3
+    if DATABASE_URL.startswith("postgresql+psycopg://") and ":6543" in DATABASE_URL:
+        engine_kwargs["connect_args"] = {"prepare_threshold": None}
+
 try:
     engine = create_engine(DATABASE_URL, **engine_kwargs)
 except Exception as exc:
+    safe_url = _mask_db_url(DATABASE_URL)
     if STRICT_POSTGRES_MODE:
         raise RuntimeError(
-            f"\n[OMNI-GUARD DATABASE FATAL] Failed to initialize PostgreSQL engine with URL '{DATABASE_URL}': {exc}"
+            f"\n[OMNI-GUARD DATABASE FATAL] Failed to initialize PostgreSQL engine for '{safe_url}'."
         ) from exc
     # Fallback to local SQLite if engine creation failed and not strict
-    sys.stderr.write(f"[OMNI-GUARD WARNING] Could not connect to '{DATABASE_URL}'. Falling back to local SQLite: {exc}\n")
+    sys.stderr.write(f"[OMNI-GUARD WARNING] Could not connect to '{safe_url}'. Falling back to local SQLite.\n")
     DATABASE_URL = f"sqlite:///{os.path.join(BACKEND_DIR, 'omni_guard.db')}"
     engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 

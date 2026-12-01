@@ -1,71 +1,55 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
+import { useRealtime } from "../context/RealtimeContext";
+import { useTheme } from "../context/ThemeContext";
 import {
-  Activity,
   Bell,
   FileSearch,
   Globe2,
-  LogOut,
   Menu,
   Mic2,
+  Moon,
   ShieldCheck,
   ShieldAlert,
   Monitor,
-  Settings as SettingsIcon,
-  FileText,
-  History as HistoryIcon,
-  Bot,
-  Laptop,
-  Cpu,
-  HardDrive,
+  Sun,
   X,
   Info,
-  MessageSquareCode,
-  Send,
-  Sparkles,
   Lock,
 } from "lucide-react";
 import { SystemProtectionCard, NetworkProxyCard } from "../components/SecurityControlCards";
+import { API_BASE } from "../services/api";
 
 
 function Dashboard() {
   const navigate = useNavigate();
-  const user = JSON.parse(localStorage.getItem("omniUser")) || {};
-  const userEmail = (user.email || "").toLowerCase();
+  const user = (() => {
+    try {
+      return JSON.parse(localStorage.getItem("omniUser") || "{}") || {};
+    } catch {
+      return {};
+    }
+  })();
   const userRole = (user.role || user.role_title || "").toLowerCase();
   const isAdmin =
     user.is_admin === true ||
     userRole === "super admin" ||
     userRole.includes("admin") ||
-    userRole.includes("ciso") ||
-    userEmail.includes("admin") ||
-    user.id === 1 ||
-    userEmail === "rachanamakwana204@gmail.com";
+    userRole.includes("ciso");
 
   const [agentStatus, setAgentStatus] = useState("Offline");
-  const [isLaunchingAgent, setIsLaunchingAgent] = useState(false);
   const [activeModal, setActiveModal] = useState(null);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(null);
 
-  // Notification Panel State
+  // Notification Panel State (populated dynamically from real telemetry)
   const [showNotifications, setShowNotifications] = useState(false);
-  const [notifications, setNotifications] = useState([
-    {
-      id: 1,
-      title: "Host Protection Sentinel Online",
-      time: "Just now",
-      type: "info",
-    },
-    {
-      id: 2,
-      title: "Hardware Telemetry Linked via psutil",
-      time: "2 mins ago",
-      type: "success",
-    },
-  ]);
+  const [notifications, setNotifications] = useState([]);
 
-  // Central OMNI Copilot Integration
-  const { openCopilot } = useCopilot();
+  // Central OMNI Copilot, Theme & Realtime Notifications
+  useCopilot();
+  const { isDark, toggleTheme } = useTheme();
+  const { notificationPermission, requestBrowserNotifications } = useRealtime();
 
   const [dashboardData, setDashboardData] = useState({
     totalScans: 0,
@@ -73,11 +57,11 @@ function Dashboard() {
     activeDevices: 1,
     securityScore: "100%",
     systemInfo: {
-      deviceType: "Windows PC / Laptop",
-      hostname: "DESKTOP-HOST",
-      os: "Windows 11",
-      ramTotal: "16.0 GB",
-      ramUsed: "0 GB",
+      deviceType: "Host Workstation",
+      hostname: "Querying...",
+      os: "Detecting...",
+      ramTotal: "—",
+      ramUsed: "—",
       ramPercent: "0%",
       cpuPercent: "0%",
     },
@@ -106,45 +90,55 @@ function Dashboard() {
   useEffect(() => {
     let isMounted = true;
 
-    // Auto-launch Desktop Sentinel in background
-    fetch("http://localhost:8000/api/agent/launch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_name: user.name || "Operator" }),
-    }).catch(() => {});
+    // Auto-launch Desktop Sentinel in background if enrolled
+    const token = localStorage.getItem("omniToken");
+    if (token) {
+      fetch(`${API_BASE}/api/agent/launch`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ user_name: user.name || "Operator" }),
+      }).catch(() => {});
+    }
 
     const fetchDashboardData = async () => {
       try {
         const token = localStorage.getItem("omniToken");
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch("http://localhost:8000/api/dashboard/summary", { headers });
+        const [res, notifRes, agentRes] = await Promise.all([
+          fetch(`${API_BASE}/api/dashboard/summary`, { headers }),
+          fetch(`${API_BASE}/api/notifications`, { headers }),
+          fetch(`${API_BASE}/api/agent/status`, { headers }),
+        ]);
+
         if (res.ok && isMounted) {
           const data = await res.json();
           setDashboardData(data);
-
-          if (data.recentAlerts && data.recentAlerts.length > 0) {
-            const threatNotifs = data.recentAlerts.map((a) => ({
-              id: a.id,
-              title: `${a.vector} Alert: ${a.target}`,
-              time: a.timestamp,
-              type: a.riskScore >= 70 ? "danger" : "info",
-            }));
-            setNotifications((prev) => {
-              const existingIds = new Set(prev.map((n) => n.id));
-              const fresh = threatNotifs.filter((n) => !existingIds.has(n.id));
-              return [...fresh, ...prev].slice(0, 8);
-            });
-          }
+          setLastUpdatedAt(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
         }
-      } catch {
-        // Fallback gracefully
-      }
 
-      try {
-        const agentRes = await fetch("http://localhost:8000/api/status");
+        if (notifRes.ok && isMounted) {
+          const nData = await notifRes.json();
+          const persisted = (nData.notifications || []).map((n) => ({
+            id: n.id,
+            title: n.title,
+            message: n.message,
+            time: n.created_at ? new Date(n.created_at).toLocaleString() : "Recent",
+            type: n.notification_type || n.type || "info",
+            is_read: Boolean(n.is_read),
+          }));
+          setNotifications(persisted.slice(0, 12));
+        }
+
         if (agentRes.ok && isMounted) {
           const aData = await agentRes.json();
-          setAgentStatus(aData.status === "active" ? "Online" : "Standby");
+          setAgentStatus(
+            aData.is_online ? "Online" : aData.installed ? "Standby" : "Offline"
+          );
+        } else if (isMounted) {
+          setAgentStatus("Offline");
         }
       } catch {
         if (isMounted) setAgentStatus("Offline");
@@ -162,144 +156,11 @@ function Dashboard() {
 
 
 
-  // Manual Trigger for Desktop Agent (.py)
-  const launchDesktopSentinel = async () => {
-    setIsLaunchingAgent(true);
-    try {
-      const res = await fetch("http://localhost:8000/api/agent/launch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_name: user.name || "Operator" }),
-      });
-      if (res.ok) {
-        setAgentStatus("Online");
-        setNotifications((prev) => [
-          {
-            id: Date.now(),
-            title: "OMNI Desktop Floating Sentinel spawned on Windows.",
-            time: "Just now",
-            type: "success",
-          },
-          ...prev,
-        ]);
-      }
-    } catch {
-      // Handled silently
-    } finally {
-      setIsLaunchingAgent(false);
-    }
-  };
-
-
-
-  const logout = () => {
-    localStorage.removeItem("omniLoggedIn");
-    localStorage.removeItem("omniUser");
-    localStorage.removeItem("omniDemoActive");
-    localStorage.removeItem("omniDemoExpiresAt");
-    navigate("/");
-  };
-
   const chartValues = Object.values(dashboardData.chartData || {});
   const maxChartValue = Math.max(...chartValues, 1);
 
   return (
     <div className="dashboard-page">
-      {/* SIDEBAR */}
-      <aside className="sidebar">
-        <div className="sidebar-logo">
-          <img src="/omni-logo.png" alt="OMNI-GUARD" />
-        </div>
-
-        <nav className="sidebar-nav">
-          <button
-            className="nav-item active"
-            onClick={() => navigate("/dashboard")}
-            type="button"
-          >
-            <Activity size={18} />
-            Dashboard
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/threats")}
-            type="button"
-          >
-            <ShieldAlert size={18} />
-            Threat Center
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/web-protection")}
-            type="button"
-          >
-            <Globe2 size={18} />
-            Web Protection
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/file-protection")}
-            type="button"
-          >
-            <FileSearch size={18} />
-            File Protection
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/voice-protection")}
-            type="button"
-          >
-            <Mic2 size={18} />
-            Voice Protection
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/endpoint")}
-            type="button"
-          >
-            <Monitor size={18} />
-            Endpoint Monitor
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => openCopilot()}
-            type="button"
-          >
-            <MessageSquareCode size={18} />
-            OMNI Copilot
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/history")}
-            type="button"
-          >
-            <HistoryIcon size={18} />
-            Scan History
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/reports")}
-            type="button"
-          >
-            <FileText size={18} />
-            Reports
-          </button>
-          <button
-            className="nav-item"
-            onClick={() => navigate("/settings")}
-            type="button"
-          >
-            <SettingsIcon size={18} />
-            Settings
-          </button>
-        </nav>
-
-        <button className="logout-button" onClick={logout} type="button">
-          <LogOut size={17} />
-          Logout
-        </button>
-      </aside>
-
       {/* MAIN CONTENT */}
       <main className="dashboard-main">
         <header className="topbar">
@@ -307,111 +168,39 @@ function Dashboard() {
             <button className="menu-button" type="button">
               <Menu size={20} />
             </button>
-            <div>
-              <p className="dashboard-label">OMNI-GUARD SECURITY CENTER</p>
-              <h1>Security Dashboard</h1>
-            </div>
-          </div>
-
-          {/* HARDWARE TELEMETRY BADGE */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "12px",
-              background: "#131722",
-              border: "1px solid rgba(255, 255, 255, 0.08)",
-              padding: "7px 14px",
-              borderRadius: "8px",
-              fontSize: "12px",
-              color: "#94a3b8",
-            }}
-          >
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                color: "#e2e8f0",
-              }}
-            >
-              <Laptop size={14} style={{ color: "#d62d2d" }} />
-              <strong>
-                {dashboardData.systemInfo?.hostname || "Local Node"}
-              </strong>
-            </span>
-            <span style={{ color: "rgba(255, 255, 255, 0.15)" }}>|</span>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-              }}
-            >
-              <HardDrive size={13} style={{ color: "#60a5fa" }} />
-              <span>
-                RAM:{" "}
-                <strong>
-                  {dashboardData.systemInfo?.ramUsed} /{" "}
-                  {dashboardData.systemInfo?.ramTotal}
-                </strong>
-              </span>
-            </span>
-            <span style={{ color: "rgba(255, 255, 255, 0.15)" }}>|</span>
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-              }}
-            >
-              <Cpu size={13} style={{ color: "#34d399" }} />
-              <span>
-                CPU: <strong>{dashboardData.systemInfo?.cpuPercent}</strong>
-              </span>
-            </span>
+            <h1>Security Dashboard</h1>
           </div>
 
           <div className="topbar-actions" style={{ position: "relative" }}>
+            {notificationPermission === "default" && (
+              <button
+                type="button"
+                onClick={requestBrowserNotifications}
+                title="Enable browser security alerts"
+                style={{
+                  background: "rgba(59, 130, 246, 0.14)",
+                  border: "1px solid rgba(59, 130, 246, 0.35)",
+                  color: "#93c5fd",
+                  padding: "5px 10px",
+                  borderRadius: "6px",
+                  fontSize: "11px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Enable Alerts
+              </button>
+            )}
             <button
-              className="agent-status-pill"
-              onClick={launchDesktopSentinel}
-              disabled={isLaunchingAgent}
-              title="Activate floating desktop agent on Windows"
+              className="theme-toggle-button"
               type="button"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "6px",
-                background:
-                  agentStatus === "Online"
-                    ? "rgba(16, 185, 129, 0.15)"
-                    : "rgba(214, 45, 45, 0.15)",
-                border:
-                  agentStatus === "Online"
-                    ? "1px solid #10b981"
-                    : "1px solid #d62d2d",
-                color: agentStatus === "Online" ? "#34d399" : "#f87171",
-                padding: "6px 14px",
-                borderRadius: "20px",
-                cursor: "pointer",
-                fontSize: "11px",
-                fontWeight: "700",
-                transition: "all 0.2s",
-              }}
+              onClick={toggleTheme}
+              title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              aria-label={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
             >
-              <Bot size={15} />
-              <span>
-                AGENT:{" "}
-                {isLaunchingAgent ? "SPAWNING..." : agentStatus.toUpperCase()}
-              </span>
+              {isDark ? <Sun size={18} /> : <Moon size={18} />}
             </button>
-
-            <div className="protection-status">
-              <span></span>
-              Protection Active
-            </div>
-
             <button
               className="notification-button"
               type="button"
@@ -419,7 +208,7 @@ function Dashboard() {
               style={{ position: "relative" }}
               title="System Alerts"
             >
-              <Bell size={19} />
+              <Bell size={18} />
               {notifications.length > 0 && (
                 <span className="notification-dot"></span>
               )}
@@ -427,15 +216,16 @@ function Dashboard() {
 
             {showNotifications && (
               <div
+                className="notifications-popover"
                 style={{
                   position: "absolute",
-                  top: "48px",
-                  right: "170px",
+                  top: "44px",
+                  right: "0",
                   width: "320px",
-                  background: "#131722",
-                  border: "1px solid rgba(255,255,255,0.12)",
+                  background: "var(--bg-card)",
+                  border: "1px solid var(--border)",
                   borderRadius: "10px",
-                  boxShadow: "0 10px 30px rgba(0,0,0,0.5)",
+                  boxShadow: "0 10px 30px rgba(0,0,0,0.22)",
                   zIndex: 1100,
                   padding: "14px",
                 }}
@@ -448,7 +238,7 @@ function Dashboard() {
                     marginBottom: "10px",
                   }}
                 >
-                  <strong style={{ fontSize: "13px", color: "#fff" }}>
+                  <strong style={{ fontSize: "13px", color: "var(--text-primary)" }}>
                     Security Incident Stream
                   </strong>
                   <button
@@ -457,7 +247,7 @@ function Dashboard() {
                     style={{
                       background: "transparent",
                       border: "none",
-                      color: "#64748b",
+                      color: "var(--text-secondary)",
                       fontSize: "11px",
                       cursor: "pointer",
                     }}
@@ -479,7 +269,7 @@ function Dashboard() {
                       <div
                         key={n.id}
                         style={{
-                          background: "#0d0f14",
+                          background: "var(--bg-main)",
                           borderLeft:
                             n.type === "danger"
                               ? "3px solid #ef4444"
@@ -489,8 +279,8 @@ function Dashboard() {
                           fontSize: "12px",
                         }}
                       >
-                        <p style={{ margin: 0, color: "#e2e8f0" }}>{n.title}</p>
-                        <small style={{ color: "#64748b", fontSize: "10px" }}>
+                        <p style={{ margin: 0, color: "var(--text-primary)" }}>{n.title}</p>
+                        <small style={{ color: "var(--text-secondary)", fontSize: "10px" }}>
                           {n.time}
                         </small>
                       </div>
@@ -498,7 +288,7 @@ function Dashboard() {
                   ) : (
                     <p
                       style={{
-                        color: "#64748b",
+                        color: "var(--text-secondary)",
                         fontSize: "12px",
                         textAlign: "center",
                         margin: "14px 0",
@@ -517,43 +307,33 @@ function Dashboard() {
                 onClick={() => navigate("/admin")}
                 title="Elevated Level 5 SOC Governance Console"
                 style={{
-                  display: "flex",
+                  display: "inline-flex",
                   alignItems: "center",
-                  gap: "7px",
+                  gap: "5px",
                   background: "linear-gradient(135deg, rgba(245, 158, 11, 0.18), rgba(217, 119, 6, 0.1))",
                   border: "1px solid rgba(245, 158, 11, 0.45)",
                   color: "#fbbf24",
-                  padding: "6px 13px",
+                  padding: "5px 10px",
                   borderRadius: "8px",
                   cursor: "pointer",
                   fontSize: "11px",
                   fontWeight: "700",
-                  letterSpacing: "0.5px",
-                  boxShadow: "0 0 12px rgba(245, 158, 11, 0.15)",
+                  letterSpacing: "0.3px",
+                  whiteSpace: "nowrap",
+                  boxShadow: "0 0 10px rgba(245, 158, 11, 0.12)",
                   transition: "all 0.2s ease",
                 }}
                 onMouseEnter={(e) => {
                   e.currentTarget.style.borderColor = "rgba(245, 158, 11, 0.8)";
-                  e.currentTarget.style.boxShadow = "0 0 18px rgba(245, 158, 11, 0.35)";
+                  e.currentTarget.style.boxShadow = "0 0 16px rgba(245, 158, 11, 0.3)";
                 }}
                 onMouseLeave={(e) => {
                   e.currentTarget.style.borderColor = "rgba(245, 158, 11, 0.45)";
-                  e.currentTarget.style.boxShadow = "0 0 12px rgba(245, 158, 11, 0.15)";
+                  e.currentTarget.style.boxShadow = "0 0 10px rgba(245, 158, 11, 0.12)";
                 }}
               >
-                <ShieldAlert size={15} color="#f59e0b" />
-                <span>ROOT ADMIN CONSOLE</span>
-                <span
-                  style={{
-                    background: "rgba(245, 158, 11, 0.25)",
-                    color: "#fff",
-                    padding: "1px 5px",
-                    borderRadius: "4px",
-                    fontSize: "9px",
-                  }}
-                >
-                  L5
-                </span>
+                <ShieldAlert size={14} color="#f59e0b" />
+                <span>Admin</span>
               </button>
             )}
 
@@ -578,7 +358,7 @@ function Dashboard() {
               </div>
               <div>
                 <strong>{user.name || "Operator"}</strong>
-                <small style={{ color: "#94a3b8" }}>
+                <small style={{ color: "var(--text-secondary)" }}>
                   {user.email || "Secure Node"}
                 </small>
               </div>
@@ -593,15 +373,28 @@ function Dashboard() {
               <h2>
                 Welcome back{user.name ? `, ${user.name.split(" ")[0]}` : ""}
               </h2>
-              <p style={{ color: "#94a3b8", marginTop: "4px" }}>
-                Host Machine:{" "}
-                <strong>{dashboardData.systemInfo?.hostname}</strong> • System
-                Architecture: <strong>{dashboardData.systemInfo?.os}</strong>
+              <p style={{ color: "var(--text-secondary)", marginTop: "4px", fontSize: "13px" }}>
+                Host: <strong>{dashboardData.systemInfo?.hostname}</strong> • OS:{" "}
+                <strong>{dashboardData.systemInfo?.os}</strong>
+                {lastUpdatedAt ? ` • Last updated ${lastUpdatedAt}` : ""}
               </p>
             </div>
-            <div className="system-secure">
-              <ShieldCheck size={18} />
-              System Shield Online
+            <div
+              className="system-secure"
+              style={
+                dashboardData.threatsDetected > 0
+                  ? {
+                      borderColor: "rgba(239, 68, 68, 0.45)",
+                      color: "#ef4444",
+                      background: "rgba(239, 68, 68, 0.1)",
+                    }
+                  : undefined
+              }
+            >
+              {dashboardData.threatsDetected > 0 ? <ShieldAlert size={18} /> : <ShieldCheck size={18} />}
+              {dashboardData.threatsDetected > 0
+                ? `${dashboardData.threatsDetected} Active Threat${dashboardData.threatsDetected === 1 ? "" : "s"}`
+                : "System Protected"}
             </div>
           </div>
 
@@ -719,24 +512,24 @@ function Dashboard() {
               }}
             >
               <div>
-                <h3 style={{ margin: 0, fontSize: "16px", fontWeight: "700", color: "#f5f5f5" }}>
+                <h3 style={{ margin: 0, fontSize: "16px", fontWeight: "700", color: "var(--text-primary)" }}>
                   Autonomous System & Network Defense
                 </h3>
-                <p style={{ margin: "2px 0 0 0", fontSize: "12px", color: "#94a3b8" }}>
+                <p style={{ margin: "2px 0 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>
                   Active host firewall filtering and loopback anti-SSRF forward gateway controls.
                 </p>
               </div>
               <span
                 style={{
                   fontSize: "11px",
-                  color: "#a7abb3",
+                  color: "var(--text-secondary)",
                   display: "inline-flex",
                   alignItems: "center",
                   gap: "6px",
-                  backgroundColor: "rgba(255, 255, 255, 0.04)",
+                  backgroundColor: "var(--bg-surface-deep)",
                   padding: "4px 10px",
                   borderRadius: "6px",
-                  border: "1px solid rgba(255, 255, 255, 0.08)",
+                  border: "1px solid var(--border-subtle)",
                 }}
               >
                 <Lock size={12} color="#f5a524" />
@@ -773,7 +566,7 @@ function Dashboard() {
                   style={{
                     padding: "40px 20px",
                     textAlign: "center",
-                    color: "#64748b",
+                    color: "var(--text-secondary)",
                   }}
                 >
                   <Info
@@ -806,7 +599,7 @@ function Dashboard() {
                               background:
                                 count > 0
                                   ? "#ef4444"
-                                  : "rgba(255,255,255,0.06)",
+                                  : "var(--border-subtle)",
                             }}
                             title={`${day}: ${count} scan(s)`}
                           ></span>
@@ -853,7 +646,7 @@ function Dashboard() {
                   style={{
                     padding: "40px 20px",
                     textAlign: "center",
-                    color: "#64748b",
+                    color: "var(--text-secondary)",
                   }}
                 >
                   <p style={{ margin: 0, fontSize: "13px" }}>
@@ -866,6 +659,55 @@ function Dashboard() {
               )}
             </section>
           </div>
+
+          {/* EMAIL SECURITY ACTIVITY */}
+          <section className="dashboard-card" style={{ marginBottom: "20px" }}>
+            <div className="card-heading">
+              <div>
+                <h3>Email Security Activity</h3>
+                <p>Phishing, spoofing, and BEC telemetry from analyzed emails</p>
+              </div>
+              <button onClick={() => navigate("/email-intelligence")} type="button">
+                Open Email Intelligence
+              </button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "12px", marginBottom: "14px" }}>
+              <div style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Total Emails Analyzed</div>
+                <div style={{ fontSize: "18px", fontWeight: 700 }}>{dashboardData.emailSecurity?.totalAnalyzed ?? 0}</div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Safe Emails</div>
+                <div style={{ fontSize: "18px", fontWeight: 700, color: "#10b981" }}>{dashboardData.emailSecurity?.safeEmails ?? 0}</div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Suspicious</div>
+                <div style={{ fontSize: "18px", fontWeight: 700, color: "#f59e0b" }}>{dashboardData.emailSecurity?.suspiciousEmails ?? 0}</div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Dangerous</div>
+                <div style={{ fontSize: "18px", fontWeight: 700, color: "#f97316" }}>{dashboardData.emailSecurity?.dangerousEmails ?? 0}</div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Critical Threats</div>
+                <div style={{ fontSize: "18px", fontWeight: 700, color: "#ef4444" }}>{dashboardData.emailSecurity?.criticalThreats ?? 0}</div>
+              </div>
+            </div>
+            {dashboardData.emailSecurity?.recentThreats?.length > 0 ? (
+              dashboardData.emailSecurity.recentThreats.map((et) => (
+                <Alert
+                  key={et.scan_uid}
+                  level={et.risk_classification === "Critical" || et.risk_classification === "High" ? "Critical" : "Low"}
+                  title={`${et.subject} (${et.sender || "Unknown"}) — ${et.risk_score}/100`}
+                  time={et.created_at ? new Date(et.created_at).toLocaleString() : ""}
+                />
+              ))
+            ) : (
+              <div style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                No suspicious or malicious email threats recorded yet.
+              </div>
+            )}
+          </section>
 
           {/* UNIFIED MODULES LINKS */}
           <section className="dashboard-card modules-section">
@@ -939,8 +781,8 @@ function Dashboard() {
         >
           <div
             style={{
-              background: "#131722",
-              border: "1px solid rgba(255,255,255,0.12)",
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
               borderRadius: "12px",
               padding: "24px",
               maxWidth: "480px",
@@ -959,7 +801,7 @@ function Dashboard() {
                 right: "16px",
                 background: "transparent",
                 border: "none",
-                color: "#64748b",
+                color: "var(--text-secondary)",
                 cursor: "pointer",
               }}
             >
@@ -971,7 +813,7 @@ function Dashboard() {
             </h3>
             <p
               style={{
-                color: "#94a3b8",
+                color: "var(--text-secondary)",
                 fontSize: "13px",
                 lineHeight: "1.5",
                 margin: "0 0 16px",
@@ -982,7 +824,7 @@ function Dashboard() {
 
             <div
               style={{
-                background: "#0d0f14",
+                background: "var(--bg-surface-deep)",
                 border: "1px solid rgba(255,255,255,0.06)",
                 padding: "12px 14px",
                 borderRadius: "8px",
@@ -992,7 +834,7 @@ function Dashboard() {
               <span
                 style={{
                   fontSize: "11px",
-                  color: "#64748b",
+                  color: "var(--text-secondary)",
                   textTransform: "uppercase",
                 }}
               >
@@ -1007,7 +849,7 @@ function Dashboard() {
               >
                 {activeModal.value}
               </h4>
-              <small style={{ color: "#cbd5e1", fontSize: "12px" }}>
+              <small style={{ color: "var(--text-secondary)", fontSize: "12px" }}>
                 {activeModal.status}
               </small>
             </div>
@@ -1025,7 +867,7 @@ function Dashboard() {
                 style={{
                   background: "transparent",
                   border: "1px solid rgba(255,255,255,0.15)",
-                  color: "#cbd5e1",
+                  color: "var(--text-secondary)",
                   padding: "8px 14px",
                   borderRadius: "6px",
                   fontSize: "12px",

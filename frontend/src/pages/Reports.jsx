@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
 import {
   FileText,
@@ -8,16 +8,14 @@ import {
   Filter,
   FileCheck,
   AlertTriangle,
-  Globe2,
   Share2,
   RefreshCw,
-  Sparkles,
   Bot,
-  X,
-  Send,
   Printer,
 } from "lucide-react";
 import "./Reports.css";
+import { omniFetch } from "../services/api";
+import Pagination from "../components/Pagination";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
 
 // Pure helper function defined outside the component to eliminate TDZ & render dependency warnings
@@ -124,6 +122,17 @@ function Reports() {
   const [auditLogs, setAuditLogs] = useState([]);
   const [reportsList, setReportsList] = useState([]);
   const [selectedReport, setSelectedReport] = useState(null);
+  const [generalReport, setGeneralReport] = useState(null);
+  const [individualScans, setIndividualScans] = useState([]);
+  const [scanPage, setScanPage] = useState(1);
+  const [scanPageSize, setScanPageSize] = useState(10);
+  const [scanTotal, setScanTotal] = useState(0);
+  const [scanTotalPages, setScanTotalPages] = useState(1);
+  const [archivePage, setArchivePage] = useState(1);
+  const [archivePageSize, setArchivePageSize] = useState(10);
+  const [activeTab, setActiveTab] = useState("general"); // "general" | "individual"
+  const [moduleFilter, setModuleFilter] = useState("all");
+  const [scanSearch, setScanSearch] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [exportNotice, setExportNotice] = useState("");
   const [refreshCount, setRefreshCount] = useState(0);
@@ -155,22 +164,42 @@ function Reports() {
 
     async function loadData() {
       try {
-        const res = await fetch("http://localhost:8000/api/history");
-        if (res.ok) {
-          const data = await res.json();
-          const logs = data.logs || [];
-          if (!ignore) {
+        const scanParams = new URLSearchParams({
+          page: String(scanPage),
+          page_size: String(scanPageSize),
+          scan_type: moduleFilter,
+        });
+        if (scanSearch.trim()) {
+          scanParams.set("search", scanSearch.trim());
+        }
+        const [genRes, scansRes, histRes] = await Promise.all([
+          omniFetch("/api/reports/general"),
+          omniFetch(`/api/reports/scans?${scanParams.toString()}`),
+          omniFetch("/api/history?limit=100"),
+        ]);
+
+        if (!ignore) {
+          if (genRes.ok) {
+            const genData = await genRes.json();
+            setGeneralReport(genData);
+          }
+          if (scansRes.ok) {
+            const scansData = await scansRes.json();
+            setIndividualScans(scansData.reports || []);
+            setScanTotal(scansData.total ?? (scansData.reports || []).length);
+            setScanTotalPages(scansData.total_pages || 1);
+          }
+          if (histRes.ok) {
+            const data = await histRes.json();
+            const logs = data.logs || [];
             setAuditLogs(logs);
             const compiled = compileDossiers(logs);
             setReportsList(compiled);
             setSelectedReport((prev) => (prev ? prev : compiled[0] || null));
-            setIsLoading(false);
-          }
-        } else {
-          if (!ignore) {
+          } else {
             setReportsList([]);
-            setIsLoading(false);
           }
+          setIsLoading(false);
         }
       } catch {
         if (!ignore) {
@@ -185,7 +214,7 @@ function Reports() {
     return () => {
       ignore = true;
     };
-  }, [refreshCount]);
+  }, [refreshCount, scanPage, scanPageSize, moduleFilter, scanSearch]);
 
   // True Physical PDF Exporter
   const exportPDF = () => {
@@ -326,9 +355,19 @@ function Reports() {
 
 
 
-  const highThreatCount = auditLogs.filter(
-    (l) => (l.riskScore || 0) >= 70,
-  ).length;
+  const highThreatCount =
+    generalReport?.threats_contained ??
+    auditLogs.filter((l) => (l.riskScore || 0) >= 70).length;
+
+  const totalScanCount = generalReport?.total_scans ?? auditLogs.length;
+
+  const archiveTotal = reportsList.length;
+  const archiveTotalPages = Math.max(1, Math.ceil(archiveTotal / archivePageSize));
+  const safeArchivePage = Math.min(Math.max(1, archivePage), archiveTotalPages);
+  const paginatedReportsList = reportsList.slice(
+    (safeArchivePage - 1) * archivePageSize,
+    safeArchivePage * archivePageSize,
+  );
 
   return (
     <div className="reports-page">
@@ -362,9 +401,9 @@ function Reports() {
               }}
               disabled={isLoading}
               style={{
-                background: "#131722",
-                border: "1px solid rgba(255,255,255,0.1)",
-                color: "#94a3b8",
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-secondary)",
                 padding: "8px 14px",
                 borderRadius: "8px",
                 fontSize: "12px",
@@ -377,14 +416,30 @@ function Reports() {
               <RefreshCw size={13} className={isLoading ? "spin-icon" : ""} />
               <span>Recompile Reports</span>
             </button>
-            <div className="live-compliance-pill">
-              <ShieldCheck size={16} />
-              <span>ISO/IEC 27001 AUDIT COMPLIANT</span>
-            </div>
           </div>
         </header>
 
         {exportNotice && <div className="export-banner">{exportNotice}</div>}
+
+        {/* MODE TABS: GENERAL REPORT vs INDIVIDUAL SCAN REPORTS */}
+        <div className="reports-mode-tabs">
+          <button
+            type="button"
+            className={`reports-tab-btn ${activeTab === "general" ? "active" : ""}`}
+            onClick={() => setActiveTab("general")}
+          >
+            <ShieldCheck size={15} />
+            <span>General Security Report</span>
+          </button>
+          <button
+            type="button"
+            className={`reports-tab-btn ${activeTab === "individual" ? "active" : ""}`}
+            onClick={() => setActiveTab("individual")}
+          >
+            <FileText size={15} />
+            <span>Individual Scan Reports ({scanTotal})</span>
+          </button>
+        </div>
 
         {/* METRICS ROW */}
         <div className="reports-stats-grid">
@@ -393,8 +448,8 @@ function Reports() {
               <span>Total Activity Logs</span>
               <FileText size={16} />
             </div>
-            <h3>{auditLogs.length} Records</h3>
-            <small>Stored in persistent audit ledger</small>
+            <h3>{totalScanCount} Records</h3>
+            <small>{generalReport?.posture || "Stored in persistent audit ledger"}</small>
           </div>
 
           <div className="report-stat-card">
@@ -405,27 +460,135 @@ function Reports() {
             <h3 className="text-red">{highThreatCount} Incidents</h3>
             <small>Risk index &ge; 70/100</small>
           </div>
-
-          <div className="report-stat-card">
-            <div className="stat-card-top">
-              <span>Primary Vectors Covered</span>
-              <Globe2 size={16} />
-            </div>
-            <h3>Web • File • Voice • Endpoint</h3>
-            <small>Cross-sensor correlation</small>
-          </div>
-
-          <div className="report-stat-card">
-            <div className="stat-card-top">
-              <span>Audit Integrity</span>
-              <FileCheck size={16} className="text-green" />
-            </div>
-            <h3 className="text-green">SHA-256 Verified</h3>
-            <small>Immutable forensic chain-of-custody</small>
-          </div>
         </div>
 
-        {/* MAIN SPLIT VIEW */}
+        {activeTab === "individual" ? (
+          <div className="dossier-view-card">
+            <div className="dossier-header-bar" style={{ marginBottom: "16px" }}>
+              <div>
+                <span className="dossier-type-badge">Module-Level Reports</span>
+                <h2>Individual Scan Reports</h2>
+                <small>Select any completed, pending, or failed scan to inspect or export its full forensic report.</small>
+              </div>
+              <input
+                type="text"
+                value={scanSearch}
+                onChange={(e) => {
+                  setScanSearch(e.target.value);
+                  setScanPage(1);
+                }}
+                placeholder="Search target, report ID, or verdict..."
+                style={{
+                  background: "var(--bg-surface-deep)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-primary)",
+                  padding: "8px 12px",
+                  borderRadius: "8px",
+                  fontSize: "12.5px",
+                  minWidth: "240px",
+                }}
+              />
+            </div>
+
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "16px" }}>
+              {[
+                { key: "all", label: "All Modules" },
+                { key: "web", label: "Web Protection" },
+                { key: "file", label: "File Protection" },
+                { key: "voice", label: "Voice Protection" },
+                { key: "email", label: "Email Header" },
+                { key: "endpoint", label: "Endpoint" },
+              ].map((m) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  className={`reports-tab-btn ${moduleFilter === m.key ? "active" : ""}`}
+                  style={{ padding: "6px 12px", fontSize: "12px" }}
+                  onClick={() => {
+                    setModuleFilter(m.key);
+                    setScanPage(1);
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {individualScans.length > 0 ? (
+              <div style={{ overflowX: "auto", maxHeight: "420px", overflowY: "auto" }}>
+                <table className="scan-reports-table">
+                  <thead>
+                    <tr>
+                      <th>Report ID</th>
+                      <th>Module</th>
+                      <th>Target</th>
+                      <th>Verdict</th>
+                      <th>Risk</th>
+                      <th>Status</th>
+                      <th>Scanned At</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {individualScans.map((r) => {
+                      const risk = r.risk_score ?? 0;
+                      return (
+                        <tr key={r.scan_id}>
+                          <td><code>{r.report_id}</code></td>
+                          <td style={{ textTransform: "uppercase", fontSize: "11px", fontWeight: 700 }}>
+                            {r.scan_type === "url" ? "Web" : r.scan_type}
+                          </td>
+                          <td style={{ maxWidth: "260px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={r.target}>
+                            <strong>{r.target}</strong>
+                          </td>
+                          <td>{r.verdict}</td>
+                          <td>
+                            <span className={`check-status-pill ${risk >= 70 ? "pill-danger" : risk >= 40 ? "pill-warn" : "pill-safe"}`}>
+                              {risk}/100
+                            </span>
+                          </td>
+                          <td style={{ textTransform: "uppercase", fontSize: "11px" }}>{r.status || "completed"}</td>
+                          <td style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                            {r.created_at ? new Date(r.created_at).toLocaleString() : "Recent"}
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn-view-report"
+                              onClick={() => navigate(`/reports/scan/${r.scan_id}`)}
+                            >
+                              <FileText size={13} /> View Report
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ padding: "36px", textAlign: "center", color: "var(--text-secondary)" }}>
+                No individual scan reports match the current filter. Run a scan in Web, File, or Voice Protection to generate one.
+              </div>
+            )}
+            <div style={{ padding: "0 16px 14px" }}>
+              <Pagination
+                page={scanPage}
+                pageSize={scanPageSize}
+                total={scanTotal}
+                totalPages={scanTotalPages}
+                loading={isLoading}
+                onPageChange={(nextPage) => setScanPage(nextPage)}
+                onPageSizeChange={(nextSize) => {
+                  setScanPageSize(nextSize);
+                  setScanPage(1);
+                }}
+              />
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* MAIN SPLIT VIEW (GENERAL REPORT) */}
         <div className="reports-split-layout">
           {/* REPORTS LIST */}
           <div className="reports-list-pane">
@@ -434,8 +597,8 @@ function Reports() {
               <span>Security Incident Archives</span>
             </div>
 
-            {reportsList.length > 0 ? (
-              reportsList.map((rep) => (
+            {paginatedReportsList.length > 0 ? (
+              paginatedReportsList.map((rep) => (
                 <div
                   key={rep.id}
                   className={`report-item-card ${selectedReport?.id === rep.id ? "active" : ""}`}
@@ -459,12 +622,24 @@ function Reports() {
                 style={{
                   padding: "30px",
                   textAlign: "center",
-                  color: "#64748b",
+                  color: "var(--text-secondary)",
                 }}
               >
                 No reports compiled yet. Scan artifacts to record logs.
               </div>
             )}
+            <Pagination
+              page={safeArchivePage}
+              pageSize={archivePageSize}
+              total={archiveTotal}
+              totalPages={archiveTotalPages}
+              loading={isLoading}
+              onPageChange={(nextPage) => setArchivePage(nextPage)}
+              onPageSizeChange={(nextSize) => {
+                setArchivePageSize(nextSize);
+                setArchivePage(1);
+              }}
+            />
           </div>
 
           {/* REPORT VIEWER / DOSSIER PANE */}
@@ -563,7 +738,7 @@ function Reports() {
                         <div
                           key={idx}
                           style={{
-                            background: "#090b0e",
+                            background: "var(--bg-surface-deep)",
                             border: "1px solid rgba(255,255,255,0.06)",
                             borderRadius: "6px",
                             padding: "10px 14px",
@@ -573,13 +748,13 @@ function Reports() {
                           }}
                         >
                           <div>
-                            <strong style={{ color: "#fff", fontSize: "13px" }}>
+                            <strong style={{ color: "var(--text-primary)", fontSize: "13px" }}>
                               {dayItem.date}
                             </strong>
                             <small
                               style={{
                                 display: "block",
-                                color: "#64748b",
+                                color: "var(--text-secondary)",
                                 fontSize: "11px",
                               }}
                             >
@@ -609,7 +784,7 @@ function Reports() {
                   ) : (
                     <p
                       style={{
-                        color: "#64748b",
+                        color: "var(--text-secondary)",
                         fontSize: "12px",
                         margin: "6px 0 0",
                       }}
@@ -644,7 +819,7 @@ function Reports() {
                 style={{
                   padding: "50px",
                   textAlign: "center",
-                  color: "#64748b",
+                  color: "var(--text-secondary)",
                 }}
               >
                 Select a dossier from the left pane to view forensic records.
@@ -652,6 +827,8 @@ function Reports() {
             )}
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );

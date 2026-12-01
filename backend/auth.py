@@ -5,74 +5,66 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import User, AuditLog
+from models import User, AuditLog, RevokedToken
 from security import decode_access_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
 ROLE_PERMISSIONS: Dict[str, List[str]] = {
-    "Super Admin": [
+    "Admin": [
         "engine_control",
         "user_management",
         "policy_override",
         "emergency_lockdown",
         "audit_export",
-        "read_telemetry",
-        "execute_scans"
-    ],
-    "admin": [
-        "engine_control",
-        "user_management",
-        "policy_override",
-        "emergency_lockdown",
-        "audit_export",
-        "read_telemetry",
-        "execute_scans"
-    ],
-    "Incident Responder": [
-        "emergency_lockdown",
-        "quarantine_override",
-        "read_telemetry",
-        "execute_scans"
-    ],
-    "Security Analyst": [
+        "feedback_management",
         "read_telemetry",
         "execute_scans",
-        "inspect_quarantine"
     ],
-    "Compliance Auditor": [
-        "audit_export",
-        "read_telemetry",
-        "compliance_inspection"
-    ],
-    "user": [
+    "User": [
         "read_telemetry",
         "execute_scans",
-        "inspect_quarantine"
-    ]
+        "inspect_quarantine",
+    ],
 }
+
+# Single consolidated Admin account
+_DEFAULT_ADMIN_EMAILS = "admin@omni-guard.local"
+AUTHORIZED_ADMIN_EMAILS = {
+    e.strip().lower()
+    for e in os.getenv("OMNI_AUTHORIZED_ADMIN_EMAILS", _DEFAULT_ADMIN_EMAILS).split(",")
+    if e.strip()
+}
+# Backward-compatible aliases
+AUTHORIZED_SUPER_ADMIN_EMAILS = AUTHORIZED_ADMIN_EMAILS
+AUTHORIZED_SUPER_ADMIN_IDS = set()
+
+
+def is_authorized_admin(user: User) -> bool:
+    """Verifies that a user strictly matches the active authorized Admin account."""
+    if not user:
+        return False
+    email_clean = (user.email or "").strip().lower()
+    role_raw = (user.role or "").strip().lower()
+    account_status = (user.account_status or "active").strip().lower()
+
+    if account_status != "active":
+        return False
+
+    if role_raw in ("admin", "super admin") and email_clean in AUTHORIZED_ADMIN_EMAILS:
+        return True
+
+    return False
+
+
+is_authorized_super_admin = is_authorized_admin
 
 
 def get_user_role_metadata(user: User) -> tuple:
-    """Returns (canonical_role, is_admin, permissions_list) for a user."""
-    role_raw = (user.role or "").strip()
-    role_title = (user.role_title or "").strip()
-    email_clean = (user.email or "").strip().lower()
-
-    # Check admin privilege
-    is_admin = (
-        role_raw in ("admin", "Super Admin") or
-        user.id == 1 or
-        "admin" in role_raw.lower() or
-        "admin" in role_title.lower() or
-        "ciso" in role_title.lower()
-    )
-
-    canonical_role = "Super Admin" if is_admin else (role_title if role_title in ROLE_PERMISSIONS else role_raw)
-    if not canonical_role or canonical_role not in ROLE_PERMISSIONS:
-        canonical_role = "Security Analyst" if not is_admin else "Super Admin"
-
-    perms = ROLE_PERMISSIONS.get(canonical_role, ROLE_PERMISSIONS.get("Security Analyst", []))
+    """Returns (canonical_role, is_admin, permissions_list) for a user under the unified Admin/User model."""
+    is_admin = is_authorized_admin(user)
+    canonical_role = "Admin" if is_admin else "User"
+    perms = ROLE_PERMISSIONS[canonical_role]
     return canonical_role, is_admin, perms
 
 
@@ -125,6 +117,24 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    jti = payload.get("jti")
+    iat = payload.get("iat")
+    if jti:
+        revoked = db.query(RevokedToken).filter(RevokedToken.jti == jti).first()
+        if revoked:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session has been revoked. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    cutoff = db.query(RevokedToken).filter(RevokedToken.jti == f"user_cutoff:{user_id}").first()
+    if cutoff and iat is not None and float(iat) < float(cutoff.revoked_at):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session invalidated due to password change. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     user = db.query(User).filter(User.id == int(user_id)).first()
     if not user:
         raise HTTPException(
@@ -165,6 +175,13 @@ def get_optional_current_user(
         return None
 
     try:
+        jti = payload.get("jti")
+        iat = payload.get("iat")
+        if jti and db.query(RevokedToken).filter(RevokedToken.jti == jti).first():
+            return None
+        cutoff = db.query(RevokedToken).filter(RevokedToken.jti == f"user_cutoff:{user_id}").first()
+        if cutoff and iat is not None and float(iat) < float(cutoff.revoked_at):
+            return None
         user = db.query(User).filter(User.id == int(user_id)).first()
         if user and (user.account_status or "").lower() == "active":
             return user
