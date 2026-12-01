@@ -544,6 +544,7 @@ oauth.register(
     jwks_uri="https://www.googleapis.com/oauth2/v3/certs",  # <--- Fixes the missing jwks_uri error
     client_kwargs={
         "scope": "openid email profile",
+        "token_endpoint_auth_method": "client_secret_post",
     },
 )
 
@@ -5234,6 +5235,9 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
         print(
             f"[OAuth] GOOGLE_CODE_EXCHANGE_FAILED error_type={type(error).__name__} "
             f"error_code={err_code} error_description={safe_desc!r} "
+            f"has_session_cookie={'session' in request.cookies} "
+            f"has_state_param={bool(request.query_params.get('state'))} "
+            f"has_code_param={bool(request.query_params.get('code'))} "
             f"target_frontend={target_frontend}"
         )
         return _oauth_fail_response("Google authentication failed or session expired. Please try again.")

@@ -225,6 +225,9 @@ def test_google_oauth_error_logging_redacts_secrets_and_accepts_verified_email(m
     captured = capsys.readouterr().out
     assert "error_type=OAuthError" in captured
     assert "error_code=invalid_grant" in captured
+    assert "has_session_cookie=" in captured
+    assert "has_state_param=True" in captured
+    assert "has_code_param=True" in captured
     assert "secret_auth_code_999" not in captured
     assert "secret_access_tok_888" not in captured
     assert "[REDACTED]" in captured
