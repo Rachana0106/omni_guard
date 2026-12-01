@@ -5264,20 +5264,49 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
     print("[OAuth] GOOGLE_USER_LOOKUP_SUCCESS")
     name = user_info.get("name")
     name = name.strip() if name else email.split("@")[0]
-    provider_id = str(user_info.get("sub", ""))
+    provider_id = str(user_info.get("sub") or user_info.get("id") or "").strip()
 
     # 3. Lookup or persist the user node in the database
     try:
-        user = db.query(User).filter(User.email == email).first()
+        user = None
+        if provider_id:
+            user = db.query(User).filter(
+                User.auth_provider == "google",
+                User.provider_user_id == provider_id,
+            ).first()
+        if not user:
+            user = db.query(User).filter(User.email == email).first()
     except Exception as db_err:
-        print(f"[OAuth] LOCAL_USER_LOOKUP_FAILED error_type={type(db_err).__name__}")
+        db.rollback()
+        from sqlalchemy.exc import ProgrammingError
+        orig_err = getattr(db_err, "orig", None)
+        pgcode = getattr(orig_err, "pgcode", None) or getattr(orig_err, "sqlstate", None)
+        raw_msg = str(orig_err or db_err).splitlines()[0]
+        safe_msg = re.sub(r"postgres(?:ql)?(?:\+\w+)?://\S+", "[REDACTED_DSN]", raw_msg)[:180]
+        print(
+            f"[OAuth] LOCAL_USER_LOOKUP_FAILED error_type={type(db_err).__name__} "
+            f"pgcode={pgcode} detail={safe_msg!r}"
+        )
+        if isinstance(db_err, ProgrammingError):
+            raise HTTPException(
+                status_code=500,
+                detail="Database schema error during user lookup. Pending database migrations must be applied.",
+            )
         raise HTTPException(status_code=500, detail="Local user lookup failed.")
 
     if user:
+        if (user.account_status or "active").lower() != "active":
+            return _oauth_fail_response("Your account is currently disabled or suspended.", status_code=403)
         print(f"[OAuth] LOCAL_USER_LOOKUP_SUCCESS user_id={user.id}")
-        if not user.provider_user_id and user.auth_provider == "google":
+        updated_profile = False
+        if provider_id and not user.provider_user_id and user.auth_provider == "google":
             # Link provider ID if previously missing
             user.provider_user_id = provider_id
+            updated_profile = True
+        if not user.is_verified:
+            user.is_verified = 1
+            updated_profile = True
+        if updated_profile:
             db.commit()
             db.refresh(user)
     else:
@@ -5548,7 +5577,14 @@ async def on_app_startup():
     try:
         seed_super_admins()
     except Exception as exc:
-        print(f"[OMNI-CORE Warning] Startup database seed deferred: {exc}")
+        from sqlalchemy.exc import ProgrammingError
+        if isinstance(exc, ProgrammingError):
+            print(
+                f"[OMNI-CORE ERROR] Database schema missing or outdated ({type(exc).__name__}). "
+                "Run 'alembic -c database/alembic.ini upgrade head' against the production database."
+            )
+        else:
+            print(f"[OMNI-CORE Warning] Startup database seed deferred: {type(exc).__name__}")
 
 USER_STATUS_STORE: Dict[int, str] = {}
 SYSTEM_LOCKDOWN_ACTIVE: bool = False

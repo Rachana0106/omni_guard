@@ -239,7 +239,7 @@ def test_google_oauth_error_logging_redacts_secrets_and_accepts_verified_email(m
                 "email": oauth_email,
                 "verified_email": True,
                 "name": "OAuth Regression User",
-                "sub": "google-sub-12345",
+                "sub": f"google-sub-{uuid.uuid4().hex[:10]}",
             },
         }
 
@@ -272,3 +272,109 @@ def test_google_oauth_error_logging_redacts_secrets_and_accepts_verified_email(m
             db.delete(u_row)
             db.commit()
         db.close()
+
+
+def test_google_oauth_provider_lookup_and_programming_error_diagnostics(monkeypatch, capsys):
+    from sqlalchemy.exc import ProgrammingError
+    from urllib.parse import urlparse, parse_qs
+    from models import ActivityHistory, OAuthHandoffCode
+
+    Base.metadata.create_all(bind=engine)
+    local_email = f"local_link_{uuid.uuid4().hex[:8]}@gmail.com"
+    db = SessionLocal()
+    existing_local = User(
+        name="Existing Local User",
+        email=local_email,
+        password_hash="hashed_pw",
+        role="user",
+        account_status="active",
+        is_verified=0,
+        auth_provider="local",
+    )
+    db.add(existing_local)
+    db.commit()
+    db.refresh(existing_local)
+    existing_id = existing_local.id
+    db.close()
+
+    async def _ok_existing(_request):
+        return {
+            "access_token": "fake_tok",
+            "userinfo": {
+                "email": local_email,
+                "email_verified": True,
+                "name": "Different Google Name",
+                "sub": "google-sub-existing-999",
+            },
+        }
+
+    monkeypatch.setattr(main.oauth.google, "authorize_access_token", _ok_existing)
+    try:
+        with TestClient(main.app) as client:
+            r_ok = client.get("/auth/google/callback?state=s3&code=c3", follow_redirects=False)
+            assert r_ok.status_code in (302, 307)
+            handoff = parse_qs(urlparse(r_ok.headers["location"]).query)["code"][0]
+            r_ex = client.post("/auth/google/exchange", json={"code": handoff})
+            assert r_ex.status_code == 200
+            assert r_ex.json()["user"]["email"] == local_email
+
+        # Confirm existing user was not duplicated and unrelated fields (name, auth_provider) preserved
+        db_check = SessionLocal()
+        users_matching = db_check.query(User).filter(User.email == local_email).all()
+        assert len(users_matching) == 1
+        assert users_matching[0].id == existing_id
+        assert users_matching[0].name == "Existing Local User"
+        assert users_matching[0].is_verified == 1
+        db_check.close()
+
+        # Simulate PostgreSQL ProgrammingError (missing column/table) with DSN in message
+        class _BrokenQuery:
+            def filter(self, *args, **kwargs):
+                return self
+
+            def first(self):
+                raise ProgrammingError(
+                    "SELECT users.id FROM users",
+                    {},
+                    Exception('column users.last_seen_at does not exist postgres://u:secret@host/db'),
+                )
+
+        orig_get_db = main.app.dependency_overrides.get(main.get_db)
+
+        class _BrokenSession:
+            def query(self, *args, **kwargs):
+                return _BrokenQuery()
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        def _broken_db_dep():
+            yield _BrokenSession()
+
+        main.app.dependency_overrides[main.get_db] = _broken_db_dep
+        try:
+            with TestClient(main.app) as client:
+                r_err = client.get("/auth/google/callback?state=s4&code=c4", headers={"Accept": "application/json"})
+                assert r_err.status_code == 500
+                assert "migrations" in r_err.json()["detail"].lower()
+            out = capsys.readouterr().out
+            assert "LOCAL_USER_LOOKUP_FAILED error_type=ProgrammingError" in out
+            assert "secret@host" not in out
+            assert "[REDACTED_DSN]" in out
+        finally:
+            if orig_get_db is not None:
+                main.app.dependency_overrides[main.get_db] = orig_get_db
+            else:
+                main.app.dependency_overrides.pop(main.get_db, None)
+    finally:
+        db_clean = SessionLocal()
+        u_row = db_clean.query(User).filter(User.email == local_email).first()
+        if u_row:
+            db_clean.query(OAuthHandoffCode).filter(OAuthHandoffCode.user_id == u_row.id).delete()
+            db_clean.query(ActivityHistory).filter(ActivityHistory.user_id == u_row.id).delete()
+            db_clean.delete(u_row)
+            db_clean.commit()
+        db_clean.close()
