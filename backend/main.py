@@ -190,8 +190,8 @@ EMAIL_VERIFICATION_CODES: Dict[str, Dict[str, Any]] = {}
 # =========================================================
 # CONFIGURATION & INITIALIZATION
 # =========================================================
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5174")
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5174").strip().rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").strip().rstrip("/")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "omni_guard_dev_session_secret_change_later")
 MASTER_ADMIN_PASSWORD = os.getenv("MASTER_ADMIN_PASSWORD", os.getenv("ADMIN_PASSWORD", "Admin@OmniGuard2026!"))
 
@@ -536,8 +536,8 @@ async def security_headers_and_limits_middleware(request: Request, call_next):
 oauth = OAuth()
 oauth.register(
     name="google",
-    client_id=os.getenv("GOOGLE_CLIENT_ID"),
-    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    client_id=(os.getenv("GOOGLE_CLIENT_ID") or "").strip() or None,
+    client_secret=(os.getenv("GOOGLE_CLIENT_SECRET") or "").strip() or None,
     access_token_url="https://oauth2.googleapis.com/token",
     authorize_url="https://accounts.google.com/o/oauth2/v2/auth",
     api_base_url="https://www.googleapis.com/oauth2/v2/",
@@ -5167,10 +5167,10 @@ class OAuthExchangeRequest(BaseModel):
 
 @app.get("/auth/google/login")
 async def google_login(request: Request, next_origin: Optional[str] = None):
-    if not os.getenv("GOOGLE_CLIENT_ID") or not os.getenv("GOOGLE_CLIENT_SECRET"):
+    if not (os.getenv("GOOGLE_CLIENT_ID") or "").strip() or not (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip():
         raise HTTPException(status_code=500, detail="Google OAuth keys missing from backend/.env")
 
-    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI") or f"{BACKEND_URL}/auth/google/callback"
+    redirect_uri = (os.getenv("GOOGLE_REDIRECT_URI") or "").strip() or f"{BACKEND_URL}/auth/google/callback"
     parsed_redir = urlparse(redirect_uri)
     canonical_backend_origin = f"{parsed_redir.scheme}://{parsed_redir.netloc}".rstrip("/")
 
@@ -5223,7 +5223,19 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
         token = await oauth.google.authorize_access_token(request)
         print(f"[OAuth] GOOGLE_CODE_EXCHANGE_SUCCESS target_frontend={target_frontend}")
     except Exception as error:
-        print(f"[OAuth] GOOGLE_CODE_EXCHANGE_FAILED error_type={type(error).__name__} target_frontend={target_frontend}")
+        err_code = getattr(error, "error", None) or "unknown_oauth_error"
+        raw_desc = str(getattr(error, "description", None) or "").strip()
+        safe_desc = re.sub(
+            r"(code|token|secret|client_secret|id_token|access_token|refresh_token)=[^&\s]+",
+            r"\1=[REDACTED]",
+            raw_desc,
+            flags=re.IGNORECASE,
+        )[:180]
+        print(
+            f"[OAuth] GOOGLE_CODE_EXCHANGE_FAILED error_type={type(error).__name__} "
+            f"error_code={err_code} error_description={safe_desc!r} "
+            f"target_frontend={target_frontend}"
+        )
         return _oauth_fail_response("Google authentication failed or session expired. Please try again.")
 
     # 1. Retrieve user info from decoded ID token or fallback to UserInfo API
@@ -5241,7 +5253,7 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
     if not email:
         print("[OAuth] GOOGLE_USER_LOOKUP_FAILED reason=missing_email")
         return _oauth_fail_response("Google did not return a valid email address.")
-    if user_info.get("email_verified") is not True:
+    if user_info.get("email_verified") is not True and user_info.get("verified_email") is not True:
         print("[OAuth] GOOGLE_USER_LOOKUP_FAILED reason=email_not_verified")
         return _oauth_fail_response("Google email address is not verified.")
 
@@ -5756,7 +5768,7 @@ def admin_login(
         key="omni_admin_session",
         value=result["access_token"],
         httponly=True,
-        samesite="lax",
+        samesite="none" if is_production else "lax",
         secure=is_production,
         max_age=900,
         path="/api/admin",
@@ -5784,7 +5796,12 @@ def admin_logout(
                 expires_at=exp_ts,
             ))
             db.commit()
-    response.delete_cookie(key="omni_admin_session", path="/api/admin")
+    response.delete_cookie(
+        key="omni_admin_session",
+        path="/api/admin",
+        samesite="none" if is_production else "lax",
+        secure=is_production,
+    )
     record_governance_audit(
         action="ADMIN_LOGOUT",
         actor="admin",

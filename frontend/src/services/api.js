@@ -1,7 +1,8 @@
 // Centralized API and Authorization Header Helper for OMNI-GUARD
 
 export const API_BASE = (
-  import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? "http://localhost:8000" : "")
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? "http://localhost:8000" : "https://omni-guard-b9p1.onrender.com")
 ).replace(/\/+$/, "");
 
 /**

@@ -21,18 +21,15 @@ if BACKEND_DIR in sys.path:
 sys.path.insert(0, BACKEND_DIR)
 
 from database import Base, DATABASE_URL, STRICT_POSTGRES_MODE
+from omni_database_config import _normalize_postgres_url, _get_postgres_driver_prefix
 import models  # Register all SQLAlchemy models on the same Base
 
 _RAW_MIGRATION_URL = os.getenv("MIGRATION_DATABASE_URL", "").strip()
 if _RAW_MIGRATION_URL:
-    if _RAW_MIGRATION_URL.startswith("postgres://"):
-        _RAW_MIGRATION_URL = _RAW_MIGRATION_URL.replace("postgres://", "postgresql+psycopg://", 1)
-    elif _RAW_MIGRATION_URL.startswith("postgresql://") and not (
-        _RAW_MIGRATION_URL.startswith("postgresql+psycopg://")
-        or _RAW_MIGRATION_URL.startswith("postgresql+psycopg2://")
-    ):
-        _RAW_MIGRATION_URL = _RAW_MIGRATION_URL.replace("postgresql://", "postgresql+psycopg://", 1)
-    MIGRATION_URL = _RAW_MIGRATION_URL
+    if _RAW_MIGRATION_URL.startswith(("postgres://", "postgresql://", "postgresql+psycopg://", "postgresql+psycopg2://")):
+        MIGRATION_URL = _normalize_postgres_url(_RAW_MIGRATION_URL, _get_postgres_driver_prefix())
+    else:
+        MIGRATION_URL = _RAW_MIGRATION_URL
 else:
     MIGRATION_URL = DATABASE_URL
 

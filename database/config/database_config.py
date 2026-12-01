@@ -1,7 +1,7 @@
 import os
 import sys
 from typing import Generator
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote, unquote
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
@@ -39,6 +39,42 @@ def _get_postgres_driver_prefix() -> str:
         except ImportError:
             return "postgresql://"
 
+def _normalize_postgres_url(raw_url: str, driver_prefix: str) -> str:
+    """Normalize PostgreSQL scheme and percent-encode special characters (such as '@') in the password."""
+    url = raw_url
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", driver_prefix, 1)
+    elif url.startswith("postgresql://") and not (
+        url.startswith("postgresql+psycopg://") or url.startswith("postgresql+psycopg2://")
+    ):
+        url = url.replace("postgresql://", driver_prefix, 1)
+
+    if "://" not in url:
+        return url
+
+    scheme, rest = url.split("://", 1)
+    # Split authority from path/query/fragment
+    slash_idx = rest.find("/")
+    q_idx = rest.find("?")
+    cut_candidates = [i for i in (slash_idx, q_idx) if i != -1]
+    cut_idx = min(cut_candidates) if cut_candidates else len(rest)
+    authority = rest[:cut_idx]
+    suffix = rest[cut_idx:]
+
+    if "@" not in authority:
+        return url
+
+    # Use rsplit('@', 1) so any unencoded '@' inside the password stays in userinfo
+    userinfo, hostport = authority.rsplit("@", 1)
+    if ":" in userinfo:
+        username, password = userinfo.split(":", 1)
+        # Idempotently encode reserved characters in password (e.g. '@', '#', ':')
+        safe_password = quote(unquote(password), safe="")
+        userinfo = f"{username}:{safe_password}"
+
+    return f"{scheme}://{userinfo}@{hostport}{suffix}"
+
+
 # Normalize legacy or shorthand URLs
 if not RAW_DATABASE_URL:
     if STRICT_POSTGRES_MODE:
@@ -51,12 +87,8 @@ if not RAW_DATABASE_URL:
     DATABASE_URL = f"sqlite:///{os.path.join(BACKEND_DIR, 'omni_guard.db')}"
 else:
     driver_prefix = _get_postgres_driver_prefix()
-    if RAW_DATABASE_URL.startswith("postgres://"):
-        DATABASE_URL = RAW_DATABASE_URL.replace("postgres://", driver_prefix, 1)
-    elif RAW_DATABASE_URL.startswith("postgresql://") and not (
-        RAW_DATABASE_URL.startswith("postgresql+psycopg://") or RAW_DATABASE_URL.startswith("postgresql+psycopg2://")
-    ):
-        DATABASE_URL = RAW_DATABASE_URL.replace("postgresql://", driver_prefix, 1)
+    if RAW_DATABASE_URL.startswith(("postgres://", "postgresql://", "postgresql+psycopg://", "postgresql+psycopg2://")):
+        DATABASE_URL = _normalize_postgres_url(RAW_DATABASE_URL, driver_prefix)
     elif RAW_DATABASE_URL.startswith("sqlite:///.") or RAW_DATABASE_URL == "sqlite:///omni_guard.db":
         # Anchor relative SQLite path to backend/omni_guard.db to avoid CWD discrepancies
         DATABASE_URL = f"sqlite:///{os.path.join(BACKEND_DIR, 'omni_guard.db')}"
