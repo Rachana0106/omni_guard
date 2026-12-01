@@ -137,6 +137,19 @@ function WebProtection() {
           targetUrl: data.url,
           domain: data.domain,
           riskScore: data.riskScore,
+          security_score:
+            data.security_score !== undefined && data.security_score !== null
+              ? data.security_score
+              : typeof data.riskScore === "number"
+                ? Math.max(0, Math.min(100, 100 - data.riskScore))
+                : null,
+          security_grade: data.security_grade,
+          assessment_status: data.assessment_status,
+          confidence_score: data.confidence_score,
+          confidence_level: data.confidence_level,
+          coverage_score: data.coverage_score,
+          completed_checks: data.completed_checks,
+          total_checks: data.total_checks,
           verdict: data.verdict,
           domainEntropy: data.domainEntropy,
           sslVerified: data.sslVerified,
