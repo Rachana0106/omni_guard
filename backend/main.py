@@ -3359,7 +3359,7 @@ def get_threat_center_events(
             sev = "Clean"
 
         ev_vector = "File" if (ev.event_type or "").startswith("file") else "Endpoint"
-        device_name = agent_hosts.get(ev.agent_id) or socket.gethostname()
+        device_name = agent_hosts.get(ev.agent_id) or ("Enrolled Device" if is_production else socket.gethostname())
         detection_reason = findings_obj.get("detection_reason") or ev.ai_summary or ev.verdict
         indicators = [
             f"Hash: {ev.sha256[:16]}..." if ev.sha256 else "Hash: Pending",
@@ -3440,7 +3440,7 @@ def get_threat_center_events(
             "file_name": s.target,
             "file_size": meta.get("fileSize", 0),
             "file_type": meta.get("fileType", raw_type),
-            "device_name": socket.gethostname(),
+            "device_name": meta.get("device_name") or meta.get("hostname") or ("Cloud Scan" if is_production else socket.gethostname()),
             "sourcePath": meta.get("sourcePath") or s.target,
             "source_path": meta.get("sourcePath") or s.target,
             "severity": sev,

@@ -1,4 +1,4 @@
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
   Sparkles,
@@ -114,9 +114,20 @@ function FormattedMessage({ text }) {
 export default function OmniCopilotDrawer() {
   const navigate = useNavigate();
   const location = useLocation();
-  const isLoggedIn =
+  const checkAuthState = () =>
     localStorage.getItem("omniLoggedIn") === "true" &&
     Boolean(localStorage.getItem("omniToken"));
+  const [isLoggedIn, setIsLoggedIn] = useState(checkAuthState);
+
+  useEffect(() => {
+    const syncAuth = () => setIsLoggedIn(checkAuthState());
+    window.addEventListener("omni-auth-changed", syncAuth);
+    window.addEventListener("storage", syncAuth);
+    return () => {
+      window.removeEventListener("omni-auth-changed", syncAuth);
+      window.removeEventListener("storage", syncAuth);
+    };
+  }, []);
   const {
     messages,
     input,
@@ -142,6 +153,15 @@ export default function OmniCopilotDrawer() {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages, isThinking, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") closeCopilot();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, closeCopilot]);
 
   // Determine dynamic prompt suggestions based on page & live scan results
   const getContextualPrompts = () => {
@@ -228,8 +248,9 @@ export default function OmniCopilotDrawer() {
 
   const chips = getContextualPrompts();
 
-  // Only show the floating AI Copilot widget when logged in and on /dashboard
-  if (!isLoggedIn || location.pathname !== "/dashboard") {
+  // Show the floating AI Copilot widget on all authenticated pages except public routes and full-page /copilot
+  const HIDDEN_COPILOT_ROUTES = new Set(["/", "/forgot-password", "/auth-success", "/copilot"]);
+  if (!isLoggedIn || HIDDEN_COPILOT_ROUTES.has(location.pathname)) {
     return null;
   }
 
@@ -240,6 +261,8 @@ export default function OmniCopilotDrawer() {
         type="button"
         className="omni-copilot-launcher"
         onClick={() => openCopilot()}
+        aria-label="Open OMNI COPILOT"
+        aria-expanded={false}
         title="Open OMNI COPILOT (Synced with your workspace)"
       >
         <div className="launcher-icon-wrap">

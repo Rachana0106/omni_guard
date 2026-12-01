@@ -589,3 +589,25 @@
   text-align: center;
   background: rgba(17, 18, 24, 0.98);
 }
+
+@media (max-width: 640px) {
+  .omni-copilot-launcher {
+    bottom: 16px;
+    right: 16px;
+    padding: 8px 14px;
+    font-size: 12px;
+  }
+
+  .omni-copilot-launcher .page-badge {
+    display: none;
+  }
+
+  .omni-copilot-drawer {
+    right: 12px;
+    left: 12px;
+    bottom: 12px;
+    width: auto;
+    max-width: none;
+    height: min(78vh, 600px);
+  }
+}
