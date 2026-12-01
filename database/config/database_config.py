@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from typing import Generator
 from urllib.parse import urlparse, quote, unquote
@@ -53,26 +54,27 @@ def _normalize_postgres_url(raw_url: str, driver_prefix: str) -> str:
         return url
 
     scheme, rest = url.split("://", 1)
-    # Split authority from path/query/fragment
-    slash_idx = rest.find("/")
-    q_idx = rest.find("?")
-    cut_candidates = [i for i in (slash_idx, q_idx) if i != -1]
-    cut_idx = min(cut_candidates) if cut_candidates else len(rest)
-    authority = rest[:cut_idx]
-    suffix = rest[cut_idx:]
-
-    if "@" not in authority:
+    # Match userinfo up to the last '@' before host[:port][/db][?query]
+    # so '/', '?', '#', ':', '@', '%' inside the password are never misparsed as host or path.
+    m = re.match(
+        r"^(?P<userinfo>.+)@(?P<host>(?:\[[^\]]+\]|[^/@\?#]+))(?P<port>:\d+)?(?P<suffix>(?:[/?].*)?)$",
+        rest,
+    )
+    if not m:
         return url
 
-    # Use rsplit('@', 1) so any unencoded '@' inside the password stays in userinfo
-    userinfo, hostport = authority.rsplit("@", 1)
+    userinfo = m.group("userinfo")
+    host = m.group("host")
+    port = m.group("port") or ""
+    suffix = m.group("suffix") or ""
+
     if ":" in userinfo:
         username, password = userinfo.split(":", 1)
-        # Idempotently encode reserved characters in password (e.g. '@', '#', ':')
+        # Idempotently encode reserved characters in password (e.g. '@', '#', ':', '/', '?')
         safe_password = quote(unquote(password), safe="")
         userinfo = f"{username}:{safe_password}"
 
-    return f"{scheme}://{userinfo}@{hostport}{suffix}"
+    return f"{scheme}://{userinfo}@{host}{port}{suffix}"
 
 
 # Normalize legacy or shorthand URLs

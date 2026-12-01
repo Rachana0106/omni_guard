@@ -177,3 +177,95 @@ def test_cloud_mode_agent_process_guards(monkeypatch):
         db.query(User).filter(User.id == u.id).delete()
         db.commit()
         db.close()
+
+
+def test_postgres_url_normalization_special_chars():
+    from sqlalchemy.engine import make_url
+    from omni_database_config import _normalize_postgres_url
+
+    raw_special = (
+        "postgresql://postgres.projref:Pass@1630#sec:ret/part%val"
+        "@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres?sslmode=require"
+    )
+    norm = _normalize_postgres_url(raw_special, "postgresql+psycopg://")
+    parsed = make_url(norm)
+    assert parsed.host == "aws-0-ap-northeast-2.pooler.supabase.com"
+    assert parsed.port == 5432
+    assert parsed.username == "postgres.projref"
+    assert parsed.database == "postgres"
+    assert parsed.password == "Pass@1630#sec:ret/part%val"
+
+    already_encoded = (
+        "postgres://postgres.projref:Pass%401630%23sec"
+        "@aws-0-ap-northeast-2.pooler.supabase.com:5432/postgres"
+    )
+    norm_idempotent = _normalize_postgres_url(already_encoded, "postgresql+psycopg://")
+    assert "%2540" not in norm_idempotent
+    assert make_url(norm_idempotent).host == "aws-0-ap-northeast-2.pooler.supabase.com"
+    assert make_url(norm_idempotent).password == "Pass@1630#sec"
+
+
+def test_google_oauth_error_logging_redacts_secrets_and_accepts_verified_email(monkeypatch, capsys):
+    from authlib.integrations.base_client.errors import OAuthError
+    from urllib.parse import urlparse, parse_qs
+
+    Base.metadata.create_all(bind=engine)
+    oauth_email = f"oauth_reg_{uuid.uuid4().hex[:8]}@gmail.com"
+
+    async def _fail_exchange(_request):
+        raise OAuthError(
+            error="invalid_grant",
+            description="Bad request code=secret_auth_code_999&token=secret_access_tok_888",
+        )
+
+    monkeypatch.setattr(main.oauth.google, "authorize_access_token", _fail_exchange)
+    with TestClient(main.app) as client:
+        r_fail = client.get("/auth/google/callback?state=s1&code=c1", headers={"Accept": "application/json"})
+        assert r_fail.status_code == 400
+    captured = capsys.readouterr().out
+    assert "error_type=OAuthError" in captured
+    assert "error_code=invalid_grant" in captured
+    assert "secret_auth_code_999" not in captured
+    assert "secret_access_tok_888" not in captured
+    assert "[REDACTED]" in captured
+
+    async def _ok_exchange(_request):
+        return {
+            "access_token": "fake_tok",
+            "userinfo": {
+                "email": oauth_email,
+                "verified_email": True,
+                "name": "OAuth Regression User",
+                "sub": "google-sub-12345",
+            },
+        }
+
+    monkeypatch.setattr(main.oauth.google, "authorize_access_token", _ok_exchange)
+    try:
+        with TestClient(main.app) as client:
+            r_ok = client.get("/auth/google/callback?state=s2&code=c2", follow_redirects=False)
+            assert r_ok.status_code in (302, 307)
+            loc = r_ok.headers["location"]
+            assert "/auth-success?" in loc
+            handoff_code = parse_qs(urlparse(loc).query)["code"][0]
+
+            r_ex1 = client.post("/auth/google/exchange", json={"code": handoff_code})
+            assert r_ex1.status_code == 200
+            assert r_ex1.json()["access_token"]
+            assert r_ex1.json()["user"]["email"] == oauth_email
+
+            # Single-use enforcement: second exchange must fail
+            r_ex2 = client.post("/auth/google/exchange", json={"code": handoff_code})
+            assert r_ex2.status_code == 401
+    finally:
+        from models import ActivityHistory, OAuthHandoffCode
+
+        db = SessionLocal()
+        u_row = db.query(User).filter(User.email == oauth_email).first()
+        if u_row:
+            db.query(OAuthHandoffCode).filter(OAuthHandoffCode.user_id == u_row.id).delete()
+            db.query(ActivityHistory).filter(ActivityHistory.user_id == u_row.id).delete()
+            db.query(UserSetting).filter(UserSetting.user_id == u_row.id).delete()
+            db.delete(u_row)
+            db.commit()
+        db.close()
