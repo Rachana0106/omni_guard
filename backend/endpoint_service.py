@@ -162,13 +162,11 @@ class EndpointSecurityService:
 
         agent_id = f"AGT-{hashlib.sha256(f'{user_id}-{hostname}-{time.time()}'.encode()).hexdigest()[:12].upper()}"
 
-        downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-        onedrive_downloads = os.path.join(os.path.expanduser("~"), "OneDrive", "Downloads")
         if monitored_folders:
-            default_folders = list(monitored_folders)
-            if os.path.isdir(downloads_dir) and downloads_dir not in default_folders:
-                default_folders.insert(0, downloads_dir)
+            default_folders = [str(f).strip() for f in monitored_folders if str(f).strip()]
         else:
+            downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+            onedrive_downloads = os.path.join(os.path.expanduser("~"), "OneDrive", "Downloads")
             default_folders = [downloads_dir]
             if os.path.isdir(onedrive_downloads):
                 default_folders.append(onedrive_downloads)

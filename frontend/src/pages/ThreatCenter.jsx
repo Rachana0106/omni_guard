@@ -318,8 +318,18 @@ function ThreatCenter() {
       });
       const data = await res.json();
       if (res.ok) {
-        setActionMessage(isReenroll ? `Re-enrolled device ${data.agent_id} and started agent.` : `Enrolled device ${data.agent_id} and started agent.`);
-        setRefreshTrigger((p) => p + 1);
+        if (data.status === "cloud_enrollment_required") {
+          setActionMessage(
+            `${data.message} Run on Windows: ${data.enroll_command || ""}`
+          );
+        } else {
+          setActionMessage(
+            isReenroll
+              ? `Re-enrolled device ${data.agent_id} and started agent.`
+              : `Enrolled device ${data.agent_id} and started agent.`
+          );
+          setRefreshTrigger((p) => p + 1);
+        }
       } else {
         setActionMessage(data.detail || "Failed to enroll Windows device.");
       }

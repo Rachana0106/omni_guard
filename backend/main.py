@@ -2961,7 +2961,8 @@ def get_detailed_agent_status(
     effective_user_id = current_user.id
     vault_dir = os.path.join(AGENT_DIR, "vault")
     quarantine_count = len(os.listdir(vault_dir)) if os.path.exists(vault_dir) else 0
-    heartbeat_timeout_seconds = max(15, int(os.getenv("OMNI_AGENT_HEARTBEAT_TIMEOUT", "45")))
+    default_hb_timeout = "90" if is_production else "45"
+    heartbeat_timeout_seconds = max(15, int(os.getenv("OMNI_AGENT_HEARTBEAT_TIMEOUT", default_hb_timeout)))
 
     agent = db.query(EndpointAgent).filter(
         EndpointAgent.user_id == effective_user_id,
@@ -2975,7 +2976,7 @@ def get_detailed_agent_status(
     diagnostic_message = "No Windows endpoint agent is currently installed for this account."
     last_hb_str = "Never"
     last_hb_iso = None
-    folders = [agent_cfg.get("watch_directory", os.path.expanduser("~/Downloads"))]
+    folders = [] if is_production else [agent_cfg.get("watch_directory", os.path.expanduser("~/Downloads"))]
     defender_active = False
     cpu_val = "0%"
     ram_val = "0 MB"
@@ -3891,6 +3892,16 @@ def enroll_local_windows_agent(
     db: Session = Depends(get_db),
 ):
     """Enrolls this Windows device for the authenticated user, writes local agent_config.json, registers Windows logon startup task, and starts the agent."""
+    if is_production or platform.system() != "Windows":
+        return {
+            "status": "cloud_enrollment_required",
+            "backend_url": BACKEND_URL,
+            "enroll_command": f'python agent.py --enroll --token "<YOUR_JWT>" --backend {BACKEND_URL}',
+            "message": (
+                "Cloud server cannot enroll your local Windows PC directly. "
+                f"Run omni-agent on your Windows device against {BACKEND_URL}."
+            ),
+        }
     _stop_local_agent_process()
     agent, raw_token = EndpointSecurityService.enroll_agent(
         db=db,

@@ -26,5 +26,6 @@ if %ERRORLEVEL% EQU 0 (
 )
 
 echo [OMNI-AGENT] Installation complete. Next: enroll in Threat Center or run:
-echo   "%PY_BIN%" agent.py --enroll --token YOUR_JWT --backend http://127.0.0.1:8000
+echo   "%PY_BIN%" agent.py --enroll --token YOUR_JWT --backend https://omni-guard-b9p1.onrender.com
+echo   (For local backend dev, use --backend http://127.0.0.1:8000)
 endlocal

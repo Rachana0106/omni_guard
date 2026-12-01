@@ -56,11 +56,56 @@ def _setup_logger() -> logging.Logger:
 logger = _setup_logger()
 
 
+def _resolve_win_known_folder(folder_guid_str: str) -> Optional[str]:
+    """Resolves a Windows Known Folder via SHGetKnownFolderPath (shell32.dll)."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import uuid
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        g = uuid.UUID(folder_guid_str)
+        guid = GUID(g.time_low, g.time_mid, g.time_hi_version, (ctypes.c_ubyte * 8).from_buffer_copy(g.bytes[8:]))
+        path_ptr = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path_ptr))
+        try:
+            if hr == 0 and path_ptr.value:
+                return os.path.abspath(path_ptr.value)
+        finally:
+            if path_ptr.value:
+                ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+    except Exception:
+        pass
+    return None
+
+
 def discover_windows_folders() -> List[str]:
-    """Discovers existing Downloads, Desktop, and Documents folders (excluding localized Dokumen)."""
+    """Discovers existing Downloads, Desktop, and Documents folders (including OneDrive & custom Known Folders)."""
     candidates: List[str] = []
     home = os.path.expanduser("~")
     if platform.system() == "Windows":
+        # 1. Authoritative Windows Known Folder API (handles custom/redirected/OneDrive Downloads)
+        known_guids = (
+            "{374DE290-123F-4565-9164-39C4925E467B}",  # FOLDERID_Downloads
+            "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",  # FOLDERID_Desktop
+            "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",  # FOLDERID_Documents
+        )
+        for guid_str in known_guids:
+            resolved = _resolve_win_known_folder(guid_str)
+            if resolved and os.path.basename(resolved).lower() != "dokumen":
+                if os.path.isdir(resolved) and resolved not in candidates:
+                    candidates.append(resolved)
+
+        # 2. Registry User Shell Folders fallback
         try:
             import winreg
             key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
@@ -77,11 +122,19 @@ def discover_windows_folders() -> List[str]:
                         pass
         except Exception:
             pass
+
+    # 3. Standard user profile & OneDrive (Personal / Commercial) roots
+    onedrive_roots = [
+        p for p in (
+            os.getenv("OneDrive", "").strip(),
+            os.getenv("OneDriveConsumer", "").strip(),
+            os.getenv("OneDriveCommercial", "").strip(),
+            os.path.join(home, "OneDrive"),
+        ) if p
+    ]
     for name in ("Downloads", "Desktop", "Documents"):
-        for candidate in (
-            os.path.join(home, name),
-            os.path.join(home, "OneDrive", name),
-        ):
+        search_paths = [os.path.join(home, name)] + [os.path.join(od, name) for od in onedrive_roots]
+        for candidate in search_paths:
             if os.path.isdir(candidate) and candidate not in candidates:
                 candidates.append(candidate)
     return candidates or [os.path.join(home, "Downloads")]
@@ -117,6 +170,11 @@ def load_config() -> Dict[str, Any]:
                             defaults[k] = legacy[k]
         except Exception:
             pass
+    # Filter out stale/non-existent paths (e.g. from cloud/other host) and re-discover if empty
+    valid_folders = [f for f in (defaults.get("monitored_folders") or []) if isinstance(f, str) and os.path.isdir(f)]
+    if not valid_folders:
+        valid_folders = discover_windows_folders()
+    defaults["monitored_folders"] = valid_folders
     return defaults
 
 

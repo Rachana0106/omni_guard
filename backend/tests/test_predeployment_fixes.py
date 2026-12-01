@@ -378,3 +378,59 @@ def test_google_oauth_provider_lookup_and_programming_error_diagnostics(monkeypa
             db_clean.delete(u_row)
             db_clean.commit()
         db_clean.close()
+
+
+def test_cloud_enroll_local_guard_and_windows_folder_preservation(monkeypatch, tmp_path):
+    from models import EndpointAgent
+    from endpoint_service import EndpointSecurityService
+    import importlib.util
+
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    u, tok = _make_user(db)
+    try:
+        # 1. In production/cloud, /api/agent/enroll-local must NOT enroll the Render host
+        monkeypatch.setattr(main, "is_production", True)
+        with TestClient(main.app) as client:
+            r = client.post(
+                "/api/agent/enroll-local",
+                json={"agent_version": "v2.4"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["status"] == "cloud_enrollment_required"
+            assert "python agent.py --enroll" in body["enroll_command"]
+
+        enrolled_count = db.query(EndpointAgent).filter(EndpointAgent.user_id == u.id).count()
+        assert enrolled_count == 0
+
+        # 2. Explicit Windows monitored_folders from agent must NOT have server ~/Downloads injected
+        custom_dl = r"D:\CustomUser\Downloads"
+        ag, _ = EndpointSecurityService.enroll_agent(
+            db=db,
+            user_id=u.id,
+            hostname="WIN-LAPTOP-01",
+            os_info="Windows 11",
+            agent_version="2.4.0",
+            monitored_folders=[custom_dl],
+        )
+        import json as _json
+        assert _json.loads(ag.monitored_folders) == [custom_dl]
+        assert ag.hostname == "WIN-LAPTOP-01"
+
+        # 3. Windows OneDriveCommercial Downloads discovery
+        agent_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "omni-agent", "agent.py")
+        spec = importlib.util.spec_from_file_location("omni_agent_mod", agent_path)
+        omni_agent_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(omni_agent_mod)
+        od_dl = tmp_path / "OneDriveCorp" / "Downloads"
+        od_dl.mkdir(parents=True)
+        monkeypatch.setenv("OneDriveCommercial", str(tmp_path / "OneDriveCorp"))
+        discovered = omni_agent_mod.discover_windows_folders()
+        assert str(od_dl) in discovered
+    finally:
+        db.query(EndpointAgent).filter(EndpointAgent.user_id == u.id).delete()
+        db.query(User).filter(User.id == u.id).delete()
+        db.commit()
+        db.close()
