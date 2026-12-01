@@ -5880,42 +5880,53 @@ class AdminLoginRequest(BaseModel):
 
 
 def _authenticate_single_admin(username_or_email: str, password: str, db: Session) -> Dict[str, Any]:
+    import hmac
+
     ident = (username_or_email or "").strip().lower()
     configured_username = os.getenv("ADMIN_USERNAME", "admin").strip().lower()
     configured_email = os.getenv("ADMIN_EMAIL", "admin@omni-guard.local").strip().lower()
-    valid_aliases = {"", "admin", "administrator", "admin@omni-guard.local", configured_username, configured_email}
-    target_email = "admin@omni-guard.local" if ident in valid_aliases else ident
-    admin_user = db.query(User).filter(User.email == target_email).first()
-
-    if not admin_user and target_email == "admin@omni-guard.local":
-        seed_super_admins()
-        admin_user = db.query(User).filter(User.email == target_email).first()
-
-    if not admin_user or not is_authorized_super_admin(admin_user):
+    valid_aliases = {"admin", "administrator", "admin@omni-guard.local", configured_username, configured_email}
+    if ident not in valid_aliases:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied. Only the authorized administrator account may access the Admin Console."
+            detail="Invalid administrator username or password.",
         )
 
-    rate_key = f"admin_verify:{admin_user.id}"
+    rate_key = "admin_verify:master"
     check_reauth_rate_limit(rate_key)
 
     clean_pwd = (password or "").strip()
     admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+    admin_user = db.query(User).filter(User.email == "admin@omni-guard.local").first()
+    env_pwd = (
+        os.getenv("OMNI_ADMIN_INITIAL_PASSWORD")
+        or os.getenv("INITIAL_ADMIN_PASSWORD")
+        or os.getenv("MASTER_ADMIN_PASSWORD")
+        or os.getenv("ADMIN_PASSWORD")
+        or ""
+    ).strip()
+
+    if not admin_cred and not (admin_user and admin_user.password_hash) and not env_pwd:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Administrator credentials are not configured on the server. Set ADMIN_PASSWORD in Render Environment Variables.",
+        )
 
     is_valid = False
-    if admin_user.password_hash and verify_password(clean_pwd, admin_user.password_hash):
+    if admin_user and admin_user.password_hash and verify_password(clean_pwd, admin_user.password_hash):
         is_valid = True
     elif admin_cred and admin_cred.password_hash and verify_password(clean_pwd, admin_cred.password_hash):
+        is_valid = True
+    elif (not admin_cred or bool(admin_cred.is_temporary)) and env_pwd and hmac.compare_digest(clean_pwd, env_pwd):
         is_valid = True
 
     if not is_valid:
         record_reauth_failure(rate_key)
         record_governance_audit(
             action="ADMIN_AUTH_FAILED",
-            actor=admin_user.email,
+            actor=ident or "unknown",
             target="ROOT_CONSOLE_GATE",
-            details=f"Invalid administrator password supplied for '{admin_user.email}'.",
+            details="Invalid administrator credentials supplied.",
             severity="CRITICAL"
         )
         raise HTTPException(
@@ -5924,6 +5935,40 @@ def _authenticate_single_admin(username_or_email: str, password: str, db: Sessio
         )
 
     clear_reauth_failure(rate_key)
+
+    # Ensure the consolidated 'admin@omni-guard.local' record exists and is active with admin role
+    if not admin_cred:
+        admin_cred = AdminCredential(
+            credential_key="master_admin_password",
+            password_hash=hash_password(clean_pwd),
+            is_temporary=1 if env_pwd else 0,
+            last_rotated_at=datetime.utcnow(),
+            last_rotated_by_email="system_init",
+        )
+        db.add(admin_cred)
+        db.commit()
+        db.refresh(admin_cred)
+
+    if not admin_user:
+        admin_user = User(
+            name="admin",
+            email="admin@omni-guard.local",
+            password_hash=admin_cred.password_hash,
+            role="admin",
+            role_title="Administrator",
+            account_status="active",
+            is_verified=1,
+            organization="OMNI Defense",
+            auth_provider="local",
+        )
+        db.add(admin_user)
+        db.commit()
+        db.refresh(admin_user)
+    elif admin_user.role != "admin" or admin_user.account_status != "active":
+        admin_user.role = "admin"
+        admin_user.account_status = "active"
+        db.commit()
+        db.refresh(admin_user)
 
     from datetime import timedelta
     admin_token = create_access_token(
