@@ -72,9 +72,9 @@ def classify_risk_score(risk_score: int) -> str:
     if risk_score >= 60:
         return "High Risk"
     if risk_score >= 40:
-        return "Elevated Risk"
-    if risk_score >= 20:
         return "Moderate Risk"
+    if risk_score >= 20:
+        return "Guarded"
     return "Low Risk"
 
 

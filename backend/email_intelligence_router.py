@@ -546,6 +546,7 @@ def delete_email_scan(
     ).all()
     for s in matching_sec:
         db.delete(s)
+    db.query(EmailReport).filter(EmailReport.email_scan_id == scan.id).delete(synchronize_session=False)
     db.delete(scan)
     db.commit()
     return {"status": "success", "message": f"Email scan {scan.scan_uid} deleted."}
