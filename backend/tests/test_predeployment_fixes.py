@@ -632,3 +632,39 @@ def test_endpoint_telemetry_enrolled_windows_device_and_remote_containment():
         db.query(User).filter(User.id.in_([user_a.id, user_b.id])).delete(synchronize_session=False)
         db.commit()
         db.close()
+
+
+def test_admin_console_missing_credentials_returns_503(monkeypatch):
+    from models import AdminCredential
+
+    Base.metadata.create_all(bind=engine)
+    for var in ("OMNI_ADMIN_INITIAL_PASSWORD", "INITIAL_ADMIN_PASSWORD", "MASTER_ADMIN_PASSWORD", "ADMIN_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+
+    db = SessionLocal()
+    admin_row = db.query(User).filter(User.email == "admin@omni-guard.local").first()
+    cred_row = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+    orig_admin_hash = admin_row.password_hash if admin_row else None
+    orig_cred_hash = cred_row.password_hash if cred_row else None
+    try:
+        if admin_row:
+            admin_row.password_hash = None
+        if cred_row:
+            db.delete(cred_row)
+        db.commit()
+
+        with TestClient(main.app) as client:
+            r = client.post("/api/admin/login", json={"username": "admin", "password": "AnyPassword!1"})
+            assert r.status_code == 503
+            assert "ADMIN_PASSWORD" in r.json()["detail"]
+    finally:
+        if admin_row and orig_admin_hash is not None:
+            admin_row.password_hash = orig_admin_hash
+        if orig_cred_hash is not None:
+            db.add(AdminCredential(
+                credential_key="master_admin_password",
+                password_hash=orig_cred_hash,
+                is_temporary=0,
+            ))
+        db.commit()
+        db.close()
