@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import "./EndpointMonitor.css";
 import { useCopilot, usePageCopilotContext } from "../context/CopilotContext";
-import { API_BASE } from "../services/api";
+import { omniFetch } from "../services/api";
 
 function EndpointMonitor() {
   const navigate = useNavigate();
@@ -32,12 +32,23 @@ function EndpointMonitor() {
   const [processes, setProcesses] = useState([]);
   const [isScanning, setIsScanning] = useState(false);
   const [isLiveConnected, setIsLiveConnected] = useState(false);
+  const [enrolled, setEnrolled] = useState(false);
+  const [devices, setDevices] = useState([]);
+  const [selectedAgentId, setSelectedAgentId] = useState("");
+  const [statusNotice, setStatusNotice] = useState("");
   const [actionMessage, setActionMessage] = useState(null);
   const [hostMetrics, setHostMetrics] = useState({
-    hostname: "Querying Host...",
-    os: "Detecting OS Kernel...",
-    cpuUsage: "0%",
-    ramUsage: "0 GB / 0 GB",
+    agentId: null,
+    hostname: "Not Connected",
+    os: "No enrolled endpoint",
+    cpuUsage: "—",
+    ramUsage: "—",
+    diskUsage: null,
+    networkInfo: null,
+    startupApps: [],
+    loggedInUser: null,
+    lastHeartbeat: null,
+    lastTelemetryAt: null,
   });
 
   // Pagination, Filtering & Sorting State
@@ -67,27 +78,61 @@ function EndpointMonitor() {
     errors: [],
   });
 
-  // Safe Asynchronous Telemetry Hook with Zero Cascading Renders
+  const applyTelemetryPayload = (data) => {
+    const isEnrolled = Boolean(data.enrolled);
+    setEnrolled(isEnrolled);
+    setDevices(data.devices || []);
+    setStatusNotice(data.message || "");
+    if (!isEnrolled) {
+      setIsLiveConnected(false);
+      setProcesses([]);
+      setHostMetrics({
+        agentId: null,
+        hostname: "No Enrolled Device",
+        os: "Windows Agent Required",
+        cpuUsage: "—",
+        ramUsage: "—",
+        diskUsage: null,
+        networkInfo: null,
+        startupApps: [],
+        loggedInUser: null,
+        lastHeartbeat: null,
+        lastTelemetryAt: null,
+      });
+      return;
+    }
+
+    if (!selectedAgentId && data.agent_id) {
+      setSelectedAgentId(data.agent_id);
+    }
+    setHostMetrics({
+      agentId: data.agent_id || null,
+      hostname: data.hostname || "Unknown Device",
+      os: data.os || "Windows",
+      cpuUsage: data.cpuUsage || "Unavailable",
+      ramUsage: data.ramUsage || "Unavailable",
+      diskUsage: data.diskUsage || null,
+      networkInfo: data.networkInfo || null,
+      startupApps: data.startupApps || [],
+      loggedInUser: data.loggedInUser || null,
+      lastHeartbeat: data.lastHeartbeat || null,
+      lastTelemetryAt: data.lastTelemetryAt || null,
+    });
+    setProcesses(data.processes || []);
+    setIsLiveConnected(Boolean(data.is_online));
+  };
+
+  // Authenticated Enrolled-Device Telemetry Polling
   useEffect(() => {
     let isMounted = true;
 
     const pullTelemetry = async () => {
       try {
-        const response = await fetch(
-          `${API_BASE}/api/telemetry/endpoint`,
-        );
+        const qs = selectedAgentId ? `?agent_id=${encodeURIComponent(selectedAgentId)}` : "";
+        const response = await omniFetch(`/api/telemetry/endpoint${qs}`);
         if (response.ok && isMounted) {
           const data = await response.json();
-          setHostMetrics({
-            hostname: data.hostname || "Local Node",
-            os: data.os || "Windows 11",
-            cpuUsage: data.cpuUsage || "0%",
-            ramUsage: data.ramUsage || "0 GB",
-          });
-          if (data.processes) {
-            setProcesses(data.processes);
-          }
-          setIsLiveConnected(true);
+          applyTelemetryPayload(data);
         } else if (isMounted) {
           setIsLiveConnected(false);
         }
@@ -97,30 +142,28 @@ function EndpointMonitor() {
     };
 
     pullTelemetry();
-    const interval = setInterval(pullTelemetry, 4000);
+    const interval = setInterval(pullTelemetry, 5000);
 
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [selectedAgentId]);
 
   const handleManualRescan = async () => {
     setIsScanning(true);
     try {
-      const response = await fetch(
-        `${API_BASE}/api/telemetry/endpoint`,
-      );
+      const qs = selectedAgentId ? `?agent_id=${encodeURIComponent(selectedAgentId)}` : "";
+      if (enrolled && selectedAgentId) {
+        await omniFetch("/api/telemetry/process/action", {
+          method: "POST",
+          body: JSON.stringify({ pid: 0, action: "rescan", device_id: selectedAgentId }),
+        }).catch(() => {});
+      }
+      const response = await omniFetch(`/api/telemetry/endpoint${qs}`);
       if (response.ok) {
         const data = await response.json();
-        setHostMetrics({
-          hostname: data.hostname || "Local Node",
-          os: data.os || "Windows 11",
-          cpuUsage: data.cpuUsage || "0%",
-          ramUsage: data.ramUsage || "0 GB",
-        });
-        if (data.processes) setProcesses(data.processes);
-        setIsLiveConnected(true);
+        applyTelemetryPayload(data);
       }
     } catch {
       setIsLiveConnected(false);
@@ -129,35 +172,38 @@ function EndpointMonitor() {
     }
   };
 
-  // Physical OS Process Termination
+  // Remote Process Containment (queued to enrolled Windows agent)
   const handleProcessTerminate = async (pid, procName) => {
+    if (!window.confirm(`End task '${procName}' (PID ${pid}) on device '${hostMetrics.hostname}'?`)) {
+      return;
+    }
     try {
-      const res = await fetch(
-        `${API_BASE}/api/telemetry/process/action`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pid, action: "kill" }),
-        },
-      );
+      const res = await omniFetch("/api/telemetry/process/action", {
+        method: "POST",
+        body: JSON.stringify({
+          pid,
+          action: "kill",
+          device_id: hostMetrics.agentId || selectedAgentId || undefined,
+          process_name: procName,
+        }),
+      });
 
       const data = await res.json();
       if (res.ok) {
         setActionMessage({
           type: "success",
-          text: data.message || `PID ${pid} (${procName}) terminated.`,
+          text: data.message || `Termination queued for PID ${pid} (${procName}).`,
         });
-        setProcesses((prev) => prev.filter((p) => p.pid !== pid));
       } else {
         throw new Error(data.detail || "Protected Windows Process.");
       }
     } catch (err) {
       setActionMessage({
         type: "error",
-        text: err.message || "Failed to terminate process.",
+        text: err.message || "Failed to queue process termination.",
       });
     }
-    setTimeout(() => setActionMessage(null), 4000);
+    setTimeout(() => setActionMessage(null), 4500);
   };
 
   // AI Copilot Dispatcher
@@ -291,12 +337,106 @@ function EndpointMonitor() {
               style={{ color: isLiveConnected ? "#34d399" : "#facc15" }}
             />
             <span>
-              {isLiveConnected
-                ? "LIVE PSUTIL SENSOR CONNECTED"
-                : "RECONNECTING KERNEL BRIDGE..."}
+              {!enrolled
+                ? "NO ENROLLED ENDPOINT"
+                : isLiveConnected
+                  ? "WINDOWS AGENT ONLINE"
+                  : "AGENT OFFLINE (STALE TELEMETRY)"}
             </span>
           </div>
         </header>
+
+        {!enrolled ? (
+          <div
+            style={{
+              padding: "14px 18px",
+              marginBottom: "16px",
+              borderRadius: "8px",
+              background: "rgba(245,158,11,0.12)",
+              border: "1px solid rgba(245,158,11,0.4)",
+              color: "#fde68a",
+              fontSize: "13px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              flexWrap: "wrap",
+            }}
+          >
+            <span>
+              {statusNotice ||
+                "No enrolled endpoint connected. Install and connect the OMNI GUARD Windows Agent to view device telemetry."}
+            </span>
+            <button
+              type="button"
+              onClick={() => navigate("/threats")}
+              style={{
+                padding: "6px 12px",
+                borderRadius: "6px",
+                border: "1px solid rgba(245,158,11,0.5)",
+                background: "rgba(245,158,11,0.18)",
+                color: "#fff",
+                cursor: "pointer",
+                fontSize: "12px",
+              }}
+            >
+              Open Threat Center Enrollment
+            </button>
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: "10px 14px",
+              marginBottom: "16px",
+              borderRadius: "8px",
+              background: "rgba(15,23,42,0.65)",
+              border: "1px solid rgba(148,163,184,0.22)",
+              color: "#cbd5e1",
+              fontSize: "12px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", gap: "14px", flexWrap: "wrap" }}>
+              <span><strong>Device ID:</strong> <code>{hostMetrics.agentId}</code></span>
+              {hostMetrics.loggedInUser && <span><strong>User:</strong> {hostMetrics.loggedInUser}</span>}
+              {hostMetrics.diskUsage?.total_gb && (
+                <span>
+                  <strong>Disk:</strong> {hostMetrics.diskUsage.used_gb} / {hostMetrics.diskUsage.total_gb} GB ({hostMetrics.diskUsage.percent}%)
+                </span>
+              )}
+              {hostMetrics.networkInfo?.ip_addresses?.length > 0 && (
+                <span><strong>IP:</strong> {hostMetrics.networkInfo.ip_addresses.join(", ")}</span>
+              )}
+              {hostMetrics.lastHeartbeat && (
+                <span><strong>Last Heartbeat:</strong> {new Date(hostMetrics.lastHeartbeat).toLocaleString()}</span>
+              )}
+            </div>
+            {devices.length > 1 && (
+              <select
+                value={selectedAgentId || hostMetrics.agentId || ""}
+                onChange={(e) => setSelectedAgentId(e.target.value)}
+                style={{
+                  background: "#0f172a",
+                  color: "#f8fafc",
+                  border: "1px solid rgba(148,163,184,0.35)",
+                  borderRadius: "6px",
+                  padding: "4px 8px",
+                  fontSize: "12px",
+                }}
+              >
+                {devices.map((d) => (
+                  <option key={d.agent_id} value={d.agent_id}>
+                    {d.hostname} ({d.is_online ? "Online" : "Offline"})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
 
         {/* FEEDBACK STATUS BANNER */}
         {actionMessage && (
@@ -368,9 +508,11 @@ function EndpointMonitor() {
               {suspiciousCount === 1 ? "Anomaly" : "Anomalies"}
             </h3>
             <small>
-              {suspiciousCount > 0
-                ? "Flagged tasks executing from AppData/Temp"
-                : "All running processes verified clean"}
+              {processes.length === 0
+                ? "No process telemetry available"
+                : suspiciousCount > 0
+                  ? "Flagged tasks executing from AppData/Temp"
+                  : "No heuristic anomalies flagged"}
             </small>
           </div>
         </div>

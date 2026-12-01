@@ -590,6 +590,8 @@ class SpamReportRequest(BaseModel):
 class ProcessActionRequest(BaseModel):
     pid: int
     action: str = "kill"
+    device_id: Optional[str] = None
+    process_name: Optional[str] = None
 
 class FeedbackData(BaseModel):
     name: str = "Anonymous Operator"
@@ -675,131 +677,233 @@ def calculate_string_entropy(text: str) -> float:
     return round(entropy, 2)
 
 # =========================================================
-# LIVE PC TELEMETRY & MULTI-VECTOR INSPECTION ENDPOINTS
+# LIVE ENDPOINT TELEMETRY (ENROLLED WINDOWS AGENT ONLY)
 # =========================================================
+AGENT_PENDING_COMMANDS: Dict[str, List[Dict[str, Any]]] = {}
+CRITICAL_WINDOWS_PROCESSES = {
+    "system",
+    "system idle process",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "explorer.exe",
+}
+
+
+def _compute_agent_online(agent: EndpointAgent, timeout_seconds: int) -> bool:
+    if agent.status in ("revoked", "superseded", "stopped", "error"):
+        return False
+    hb = agent.last_heartbeat
+    if not hb:
+        return False
+    if hb.tzinfo is None:
+        hb = hb.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - hb).total_seconds() < timeout_seconds
+
+
 @app.get("/api/telemetry/endpoint")
 def get_live_endpoint_data(
     search: Optional[str] = None,
     status: Optional[str] = None,
     sort_by: Optional[str] = None,
-    sort_dir: Optional[str] = "asc"
+    sort_dir: Optional[str] = "asc",
+    agent_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Captures real host metrics and running processes directly from the local Windows machine."""
-    cpu_percent = psutil.cpu_percent(interval=0.2)
-    ram = psutil.virtual_memory()
+    """Returns real telemetry from the authenticated user's enrolled Windows endpoint agent (never Render server psutil)."""
+    default_hb = "90" if is_production else "45"
+    hb_timeout = max(15, int(os.getenv("OMNI_AGENT_HEARTBEAT_TIMEOUT", default_hb)))
 
-    live_procs = []
-    suspicious_dirs = ["temp", "appdata\\local\\temp"]
+    user_agents = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == current_user.id,
+        EndpointAgent.status.notin_(["revoked", "superseded"]),
+    ).order_by(EndpointAgent.last_heartbeat.desc()).all()
 
-    for proc in psutil.process_iter(['pid', 'name', 'exe', 'cpu_percent', 'memory_info']):
-        try:
-            info = proc.info
-            name = info.get('name') or "System"
-            exe_path = info.get('exe') or "System Protected / Kerneltask"
-            cpu = f"{info.get('cpu_percent', 0.0):.1f}%"
-            mem_mb = f"{info['memory_info'].rss / (1024 * 1024):.1f} MB" if info.get('memory_info') else "0 MB"
+    selected = None
+    if agent_id:
+        for ag in user_agents:
+            if ag.agent_id == agent_id:
+                selected = ag
+                break
+        if not selected:
+            raise HTTPException(status_code=404, detail="Enrolled device not found for this account.")
 
-            is_suspicious = any(k in exe_path.lower() for k in suspicious_dirs) or ("powershell" in name.lower() and "-enc" in exe_path.lower())
+    if not user_agents:
+        return {
+            "enrolled": False,
+            "is_online": False,
+            "agent_id": None,
+            "hostname": None,
+            "os": None,
+            "cpuUsage": None,
+            "ramUsage": None,
+            "diskUsage": None,
+            "networkInfo": None,
+            "startupApps": [],
+            "loggedInUser": None,
+            "lastHeartbeat": None,
+            "lastTelemetryAt": None,
+            "total_count": 0,
+            "matching_count": 0,
+            "processes": [],
+            "devices": [],
+            "message": "No enrolled endpoint connected. Install and connect the OMNI GUARD Windows Agent to view device telemetry.",
+        }
 
-            live_procs.append({
-                "pid": info['pid'],
-                "name": name,
-                "path": exe_path,
-                "cpu": cpu,
-                "ram": mem_mb,
-                "status": "Suspicious" if is_suspicious else "Normal",
-                "threat": "Execution from Temp/AppData directory flagged" if is_suspicious else "None"
-            })
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
+    if not selected:
+        selected = user_agents[0]
 
-    total_procs_count = len(live_procs)
+    devices_summary = [
+        {
+            "agent_id": ag.agent_id,
+            "hostname": ag.hostname,
+            "os_info": ag.os_info,
+            "status": ag.status,
+            "is_online": _compute_agent_online(ag, hb_timeout),
+            "last_heartbeat": ag.last_heartbeat.replace(tzinfo=timezone.utc).isoformat() if ag.last_heartbeat and ag.last_heartbeat.tzinfo is None else (ag.last_heartbeat.isoformat() if ag.last_heartbeat else None),
+        }
+        for ag in user_agents
+    ]
+
+    runtime = _get_agent_runtime_health(selected.agent_id)
+    is_online = _compute_agent_online(selected, hb_timeout)
+    raw_procs = list(runtime.get("processes") or [])
 
     # Filtering
     if status and status.lower() != "all":
-        live_procs = [p for p in live_procs if p["status"].lower() == status.lower()]
+        raw_procs = [p for p in raw_procs if str(p.get("status", "")).lower() == status.lower()]
 
     if search and search.strip():
         q = search.strip().lower()
-        live_procs = [
-            p for p in live_procs
-            if q in str(p["pid"]) or q in p["name"].lower() or q in p["path"].lower() or q in p["threat"].lower()
+        raw_procs = [
+            p for p in raw_procs
+            if q in str(p.get("pid", ""))
+            or q in str(p.get("name", "")).lower()
+            or q in str(p.get("path", "")).lower()
+            or q in str(p.get("threat", "")).lower()
         ]
 
     # Sorting
     if sort_by:
         is_desc = sort_dir.lower() == "desc"
         if sort_by == "pid":
-            live_procs.sort(key=lambda x: x["pid"], reverse=is_desc)
+            raw_procs.sort(key=lambda x: int(x.get("pid") or 0), reverse=is_desc)
         elif sort_by == "name":
-            live_procs.sort(key=lambda x: x["name"].lower(), reverse=is_desc)
+            raw_procs.sort(key=lambda x: str(x.get("name", "")).lower(), reverse=is_desc)
         elif sort_by == "cpu":
-            live_procs.sort(key=lambda x: float(x["cpu"].replace("%", "") or 0), reverse=is_desc)
+            raw_procs.sort(key=lambda x: float(str(x.get("cpu", "0")).replace("%", "") or 0), reverse=is_desc)
         elif sort_by == "ram":
-            live_procs.sort(key=lambda x: float(x["ram"].split()[0] or 0), reverse=is_desc)
+            raw_procs.sort(key=lambda x: float(str(x.get("ram", "0")).split()[0] or 0), reverse=is_desc)
         elif sort_by == "status":
-            live_procs.sort(key=lambda x: 0 if x["status"] == "Suspicious" else 1, reverse=is_desc)
+            raw_procs.sort(key=lambda x: 0 if x.get("status") == "Suspicious" else 1, reverse=is_desc)
     else:
-        live_procs.sort(key=lambda x: 0 if x["status"] == "Suspicious" else 1)
+        raw_procs.sort(key=lambda x: 0 if x.get("status") == "Suspicious" else 1)
+
+    ram_used_gb = runtime.get("ram_used_gb")
+    ram_total_gb = runtime.get("ram_total_gb")
+    if ram_used_gb is not None and ram_total_gb is not None:
+        ram_usage_str = f"{ram_used_gb:.1f} GB / {ram_total_gb:.1f} GB"
+    elif selected.memory_mb:
+        ram_usage_str = f"{selected.memory_mb:.1f} MB (Agent)"
+    else:
+        ram_usage_str = "Unavailable"
+
+    hb_iso = (
+        selected.last_heartbeat.replace(tzinfo=timezone.utc).isoformat()
+        if selected.last_heartbeat and selected.last_heartbeat.tzinfo is None
+        else (selected.last_heartbeat.isoformat() if selected.last_heartbeat else None)
+    )
 
     return {
-        "hostname": platform.node(),
-        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
-        "cpuUsage": f"{cpu_percent}%",
-        "ramUsage": f"{ram.used / (1024**3):.1f} GB / {ram.total / (1024**3):.1f} GB",
-        "total_count": total_procs_count,
-        "matching_count": len(live_procs),
-        "processes": live_procs[:200]
+        "enrolled": True,
+        "is_online": is_online,
+        "agent_id": selected.agent_id,
+        "hostname": selected.hostname,
+        "os": selected.os_info,
+        "cpuUsage": f"{selected.cpu_percent:.1f}%" if selected.cpu_percent is not None else "Unavailable",
+        "ramUsage": ram_usage_str,
+        "diskUsage": runtime.get("disk_usage"),
+        "networkInfo": runtime.get("network_info"),
+        "startupApps": runtime.get("startup_apps") or [],
+        "loggedInUser": runtime.get("logged_in_user"),
+        "lastHeartbeat": hb_iso,
+        "lastTelemetryAt": runtime.get("last_telemetry_at") or hb_iso,
+        "total_count": len(runtime.get("processes") or []),
+        "matching_count": len(raw_procs),
+        "processes": raw_procs[:200],
+        "devices": devices_summary,
+        "message": None if is_online else "Endpoint agent is currently offline. Showing last known telemetry.",
     }
 
+
 @app.post("/api/telemetry/process/action")
-def manage_process(payload: ProcessActionRequest):
-    """
-    Physical OS Process Termination via psutil & Windows syscall.
-    """
-    target_pid = payload.pid
-    try:
-        proc = psutil.Process(target_pid)
-        proc_name = proc.name()
-        
-        # Guard: do not kill backend server itself
-        if target_pid == os.getpid():
-            raise HTTPException(status_code=400, detail="Cannot terminate OMNI-GUARD Core backend process.")
+def manage_process(
+    payload: ProcessActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Queues a process containment or rescan command for the user's enrolled Windows endpoint agent."""
+    target_pid = int(payload.pid)
+    proc_name_lower = (payload.process_name or "").strip().lower()
 
-        if payload.action == "kill":
-            proc.terminate()
-            gone, alive = psutil.wait_procs([proc], timeout=2)
-            if alive:
-                proc.kill()
-
-            record_audit_log(
-                "Endpoint",
-                f"PID {target_pid} ({proc_name})",
-                "PROCESS TERMINATED BY SOC",
-                10,
-                f"PID-{target_pid}-SIGKILL"
+    if payload.action == "kill":
+        if target_pid <= 4 or proc_name_lower in CRITICAL_WINDOWS_PROCESSES:
+            raise HTTPException(
+                status_code=403,
+                detail="Access Denied: Cannot terminate critical Windows system process.",
             )
 
-            return {
-                "status": "success",
-                "message": f"Process '{proc_name}' (PID: {target_pid}) successfully terminated."
-            }
+    query = db.query(EndpointAgent).filter(
+        EndpointAgent.user_id == current_user.id,
+        EndpointAgent.status.notin_(["revoked", "superseded"]),
+    )
+    if payload.device_id:
+        agent = query.filter(EndpointAgent.agent_id == payload.device_id).first()
+    else:
+        agent = query.order_by(EndpointAgent.last_heartbeat.desc()).first()
 
-        return {"status": "success", "message": f"Action '{payload.action}' logged for PID {target_pid}."}
-    except psutil.NoSuchProcess:
-        return {"status": "info", "message": f"PID {target_pid} has already exited."}
-    except psutil.AccessDenied:
-        try:
-            if platform.system() == "Windows":
-                subprocess.run(["taskkill", "/F", "/PID", str(int(target_pid))], shell=False, check=True)
-            else:
-                import signal
-                os.kill(int(target_pid), signal.SIGKILL)
-            return {"status": "success", "message": f"PID {target_pid} terminated."}
-        except Exception:
-            raise HTTPException(status_code=403, detail="Access Denied: Protected system process.")
-    except Exception:
-        raise HTTPException(status_code=500, detail="Endpoint process action failed.")
+    if not agent:
+        raise HTTPException(
+            status_code=404,
+            detail="No enrolled Windows endpoint found for this account.",
+        )
+
+    cmd_id = f"CMD-{secrets.token_hex(6).upper()}"
+    AGENT_PENDING_COMMANDS.setdefault(agent.agent_id, []).append({
+        "command_id": cmd_id,
+        "action": payload.action,
+        "pid": target_pid,
+        "process_name": payload.process_name,
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    log_audit_event(
+        db,
+        action="ENDPOINT_PROCESS_COMMAND_QUEUED",
+        actor_email=current_user.email,
+        actor_user_id=current_user.id,
+        target_type="EndpointAgent",
+        target_id=agent.agent_id,
+        details=f"Queued '{payload.action}' for PID {target_pid} on {agent.hostname}",
+        severity="WARNING" if payload.action == "kill" else "INFO",
+    )
+
+    return {
+        "status": "queued",
+        "command_id": cmd_id,
+        "device_id": agent.agent_id,
+        "hostname": agent.hostname,
+        "message": (
+            f"Termination command for PID {target_pid} queued for enrolled device '{agent.hostname}'."
+            if payload.action == "kill"
+            else f"Action '{payload.action}' queued for enrolled device '{agent.hostname}'."
+        ),
+    }
     
 # =========================================================
 # VECTOR 1: FILE PROTECTION STATIC INSPECTION
@@ -2899,6 +3003,9 @@ async def receive_agent_heartbeat(
     )
 
     folders = json.loads(updated_agent.monitored_folders or "[]")
+    existing_runtime = _get_agent_runtime_health(updated_agent.agent_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    has_procs = payload.processes is not None
     _save_agent_runtime_health(
         updated_agent.agent_id,
         {
@@ -2909,18 +3016,56 @@ async def receive_agent_heartbeat(
             "skipped_folders": payload.skipped_folders or {},
             "last_event_at": payload.last_event_at,
             "last_scan_at": getattr(payload, "last_scan_at", None),
-            "last_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_sync_at": now_iso,
+            "last_telemetry_at": now_iso if has_procs else existing_runtime.get("last_telemetry_at", now_iso),
             "last_error": payload.last_error,
+            "ram_total_gb": payload.ram_total_gb if payload.ram_total_gb is not None else existing_runtime.get("ram_total_gb"),
+            "ram_used_gb": payload.ram_used_gb if payload.ram_used_gb is not None else existing_runtime.get("ram_used_gb"),
+            "disk_usage": payload.disk_usage if payload.disk_usage is not None else existing_runtime.get("disk_usage"),
+            "network_info": payload.network_info if payload.network_info is not None else existing_runtime.get("network_info"),
+            "processes": (payload.processes[:200] if payload.processes is not None else existing_runtime.get("processes", [])),
+            "startup_apps": (payload.startup_apps[:100] if payload.startup_apps is not None else existing_runtime.get("startup_apps", [])),
+            "logged_in_user": payload.logged_in_user if payload.logged_in_user is not None else existing_runtime.get("logged_in_user"),
         },
     )
 
+    pending_cmds = AGENT_PENDING_COMMANDS.pop(updated_agent.agent_id, [])
     return {
         "status": "acknowledged",
         "agent_status": updated_agent.status,
         "monitored_folders": folders,
         "exclusions": json.loads(updated_agent.exclusions or "[]"),
-        "server_time": datetime.now(timezone.utc).isoformat()
+        "pending_commands": pending_cmds,
+        "server_time": now_iso,
     }
+
+
+@app.post("/api/agent/command-result")
+def report_agent_command_result(
+    payload: Dict[str, Any],
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Receives execution result of a queued endpoint command from the Windows agent."""
+    auth_header = request.headers.get("Authorization") or request.headers.get("X-Agent-Key") or request.headers.get("X-Agent-Token") or ""
+    token = auth_header.replace("Bearer ", "").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Agent authentication token is required.")
+    agent = EndpointSecurityService.verify_agent(db, token)
+    if not agent:
+        raise HTTPException(status_code=401, detail="Invalid or revoked agent authentication credentials.")
+
+    log_audit_event(
+        db,
+        action="ENDPOINT_COMMAND_RESULT",
+        actor_email=f"agent:{agent.agent_id}",
+        actor_user_id=agent.user_id,
+        target_type="EndpointAgent",
+        target_id=agent.agent_id,
+        details=f"Command {payload.get('command_id')} ({payload.get('action')} PID {payload.get('pid')}): {payload.get('status')}",
+        severity="INFO",
+    )
+    return {"status": "recorded"}
 
 
 @app.get("/api/agent/status")

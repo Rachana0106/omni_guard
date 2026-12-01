@@ -55,6 +55,172 @@ def _setup_logger() -> logging.Logger:
 
 logger = _setup_logger()
 
+CRITICAL_WINDOWS_PROCESSES = {
+    "system",
+    "system idle process",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "explorer.exe",
+}
+
+
+def _collect_host_telemetry() -> Dict[str, Any]:
+    """Collects genuine local Windows host CPU, RAM, disk, network, startup apps, and process telemetry."""
+    import getpass
+
+    vm = psutil.virtual_memory()
+    sys_cpu = round(psutil.cpu_percent(interval=None), 2)
+    ram_total_gb = round(vm.total / (1024 ** 3), 2)
+    ram_used_gb = round(vm.used / (1024 ** 3), 2)
+
+    disk_info: Dict[str, Any] = {}
+    try:
+        du = psutil.disk_usage(os.path.abspath(os.sep))
+        disk_info = {
+            "used_gb": round(du.used / (1024 ** 3), 1),
+            "total_gb": round(du.total / (1024 ** 3), 1),
+            "percent": round(du.percent, 1),
+        }
+    except Exception:
+        pass
+
+    ip_list: List[str] = []
+    try:
+        for _iface, addrs in psutil.net_if_addrs().items():
+            for addr in addrs:
+                if addr.family == socket.AF_INET and not addr.address.startswith("127."):
+                    ip_list.append(addr.address)
+    except Exception:
+        pass
+
+    startup_apps: List[Dict[str, str]] = []
+    if platform.system() == "Windows":
+        try:
+            import winreg
+            run_paths = [
+                (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            ]
+            for hive, subkey in run_paths:
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        idx = 0
+                        while idx < 50:
+                            try:
+                                name, val, _ = winreg.EnumValue(k, idx)
+                                startup_apps.append({"name": str(name), "command": str(val)[:220]})
+                                idx += 1
+                            except OSError:
+                                break
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    procs: List[Dict[str, Any]] = []
+    suspicious_dirs = ("\\temp\\", "\\appdata\\local\\temp\\")
+    for p in psutil.process_iter(["pid", "name", "exe", "cpu_percent", "memory_info"]):
+        try:
+            info = p.info
+            pid = info.get("pid")
+            name = info.get("name") or "Unknown"
+            exe_raw = info.get("exe")
+            cpu_val = f"{(info.get('cpu_percent') or 0.0):.1f}%"
+            mem_info = info.get("memory_info")
+            ram_val = f"{mem_info.rss / (1024 * 1024):.1f} MB" if mem_info else "0 MB"
+
+            if not exe_raw:
+                procs.append({
+                    "pid": pid,
+                    "name": name,
+                    "path": "Unavailable (Protected / Access Denied)",
+                    "cpu": cpu_val,
+                    "ram": ram_val,
+                    "status": "Unknown",
+                    "threat": "Executable path not inspectable without elevated privileges",
+                })
+                continue
+
+            exe_lower = exe_raw.lower()
+            is_susp = any(d in exe_lower for d in suspicious_dirs) or (
+                "powershell" in name.lower() and "-enc" in exe_lower
+            )
+            procs.append({
+                "pid": pid,
+                "name": name,
+                "path": exe_raw,
+                "cpu": cpu_val,
+                "ram": ram_val,
+                "status": "Suspicious" if is_susp else "Observed",
+                "threat": "Execution from Temp/AppData directory flagged" if is_susp else "No heuristic anomaly detected",
+            })
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    procs.sort(key=lambda x: (0 if x["status"] == "Suspicious" else 1, -float(x["ram"].split()[0] or 0)))
+    return {
+        "cpu_percent": sys_cpu,
+        "ram_total_gb": ram_total_gb,
+        "ram_used_gb": ram_used_gb,
+        "disk_usage": disk_info,
+        "network_info": {"ip_addresses": ip_list[:6]},
+        "startup_apps": startup_apps[:50],
+        "logged_in_user": getpass.getuser(),
+        "processes": procs[:200],
+    }
+
+
+def _execute_pending_commands(commands: List[Dict[str, Any]], backend_url: str, headers: Dict[str, str], monitor: FolderMonitor) -> None:
+    for cmd in commands:
+        cmd_id = cmd.get("command_id")
+        action = cmd.get("action")
+        pid = cmd.get("pid")
+        result_status = "completed"
+        detail = ""
+        try:
+            if action == "kill" and pid is not None:
+                target_pid = int(pid)
+                if target_pid <= 4 or target_pid == os.getpid():
+                    result_status = "rejected"
+                    detail = "Protected system or agent process."
+                else:
+                    p = psutil.Process(target_pid)
+                    pname = (p.name() or "").lower()
+                    if pname in CRITICAL_WINDOWS_PROCESSES:
+                        result_status = "rejected"
+                        detail = f"Refused to terminate critical Windows process '{pname}'."
+                    else:
+                        p.terminate()
+                        _gone, alive = psutil.wait_procs([p], timeout=2)
+                        if alive:
+                            p.kill()
+                        detail = f"Terminated PID {target_pid} ({pname})."
+            elif action == "rescan":
+                monitor.refresh_watchers()
+                detail = "Triggered local folder watcher refresh."
+        except psutil.NoSuchProcess:
+            result_status = "already_exited"
+            detail = f"PID {pid} already exited."
+        except psutil.AccessDenied:
+            result_status = "access_denied"
+            detail = f"Access denied terminating PID {pid}."
+        except Exception as exc:
+            result_status = "error"
+            detail = str(exc)[:180]
+
+        send_with_backoff(
+            "POST",
+            f"{backend_url}/api/agent/command-result",
+            headers,
+            {"command_id": cmd_id, "action": action, "pid": pid, "status": result_status, "detail": detail},
+            max_retries=1,
+        )
+
 
 def _resolve_win_known_folder(folder_guid_str: str) -> Optional[str]:
     """Resolves a Windows Known Folder via SHGetKnownFolderPath (shell32.dll)."""
@@ -447,13 +613,21 @@ def run_agent(override_folders: Optional[List[str]] = None) -> None:
             if now - last_hb >= next_hb_delay:
                 last_hb = now
                 mon_state = monitor.get_monitoring_state()
+                host_tel = _collect_host_telemetry()
                 hb_payload = {
                     "agent_id": cfg.get("agent_id"),
                     "hostname": socket.gethostname(),
                     "os_info": f"{platform.system()} {platform.release()} ({platform.machine()})",
                     "agent_version": AGENT_VERSION,
-                    "cpu_percent": round(proc.cpu_percent(interval=None), 2),
+                    "cpu_percent": host_tel["cpu_percent"],
                     "memory_mb": round(proc.memory_info().rss / (1024 * 1024), 2),
+                    "ram_total_gb": host_tel["ram_total_gb"],
+                    "ram_used_gb": host_tel["ram_used_gb"],
+                    "disk_usage": host_tel["disk_usage"],
+                    "network_info": host_tel["network_info"],
+                    "startup_apps": host_tel["startup_apps"],
+                    "logged_in_user": host_tel["logged_in_user"],
+                    "processes": host_tel["processes"],
                     "defender_available": defender_ok,
                     "status": "paused" if paused else ("error" if mon_state == "Error" else "active"),
                     "monitoring_status": mon_state,
@@ -493,6 +667,9 @@ def run_agent(override_folders: Optional[List[str]] = None) -> None:
                         cfg["monitored_folders"] = folders
                         cfg["exclusions"] = exclusions
                         save_config(cfg)
+                    pending_cmds = hb_data.get("pending_commands") or []
+                    if pending_cmds:
+                        _execute_pending_commands(pending_cmds, backend_url, headers, monitor)
                         logger.info("Reconfigured monitored folders (%d/%d active)", len(active_folders), len(monitor.folders))
                 elif hb_resp is not None:
                     connected = False

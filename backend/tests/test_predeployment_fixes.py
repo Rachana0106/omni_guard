@@ -499,3 +499,136 @@ def test_admin_console_auth_with_env_and_rbac_enforcement(monkeypatch):
         db.query(User).filter(User.id == normal_user.id).delete()
         db.commit()
         db.close()
+
+
+def test_endpoint_telemetry_enrolled_windows_device_and_remote_containment():
+    from models import EndpointAgent
+
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    user_a, tok_a = _make_user(db)
+    user_b, tok_b = _make_user(db)
+    try:
+        with TestClient(main.app) as client:
+            # 1. Unauthenticated rejected
+            assert client.get("/api/telemetry/endpoint").status_code == 401
+            assert client.post("/api/telemetry/process/action", json={"pid": 1234, "action": "kill"}).status_code == 401
+
+            # 2. User with no enrolled device sees empty unenrolled state (never server psutil)
+            r_empty = client.get("/api/telemetry/endpoint", headers={"Authorization": f"Bearer {tok_a}"})
+            assert r_empty.status_code == 200
+            assert r_empty.json()["enrolled"] is False
+            assert r_empty.json()["processes"] == []
+            assert "No enrolled endpoint connected" in r_empty.json()["message"]
+
+            # 3. Enroll two Windows devices for user_a
+            e1 = client.post(
+                "/api/agent/enroll",
+                json={"hostname": "WIN-DESKTOP-A1", "os_info": "Windows 11 Pro", "agent_version": "2.4.0"},
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert e1.status_code == 200
+            ag1_id = e1.json()["agent_id"]
+            ag1_tok = e1.json()["agent_token"]
+
+            e2 = client.post(
+                "/api/agent/enroll",
+                json={"hostname": "WIN-LAPTOP-A2", "os_info": "Windows 11 Home", "agent_version": "2.4.0"},
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert e2.status_code == 200
+            ag2_id = e2.json()["agent_id"]
+
+            # 4. Agent 1 sends Windows telemetry heartbeat
+            hb1 = client.post(
+                "/api/agent/heartbeat",
+                json={
+                    "agent_id": ag1_id,
+                    "hostname": "WIN-DESKTOP-A1",
+                    "os_info": "Windows 11 Pro (AMD64)",
+                    "cpu_percent": 18.5,
+                    "memory_mb": 42.0,
+                    "ram_used_gb": 7.4,
+                    "ram_total_gb": 16.0,
+                    "disk_usage": {"used_gb": 120.5, "total_gb": 512.0, "percent": 23.5},
+                    "network_info": {"ip_addresses": ["192.168.1.55"]},
+                    "logged_in_user": "Rachana",
+                    "startup_apps": [{"name": "OneDrive", "command": "C:\\Program Files\\OneDrive\\OneDrive.exe"}],
+                    "processes": [
+                        {
+                            "pid": 4420,
+                            "name": "notepad.exe",
+                            "path": "C:\\Windows\\System32\\notepad.exe",
+                            "cpu": "0.2%",
+                            "ram": "14.5 MB",
+                            "status": "Observed",
+                            "threat": "No heuristic anomaly detected",
+                        }
+                    ],
+                },
+                headers={"X-Agent-Key": ag1_tok},
+            )
+            assert hb1.status_code == 200
+
+            # 5. Endpoint page retrieves enrolled Windows device telemetry
+            r_tel = client.get(
+                f"/api/telemetry/endpoint?agent_id={ag1_id}",
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert r_tel.status_code == 200
+            td = r_tel.json()
+            assert td["enrolled"] is True
+            assert td["is_online"] is True
+            assert td["hostname"] == "WIN-DESKTOP-A1"
+            assert td["loggedInUser"] == "Rachana"
+            assert len(td["devices"]) == 2
+            assert td["processes"][0]["name"] == "notepad.exe"
+
+            # 6. User B cannot access User A's device
+            r_b = client.get(
+                f"/api/telemetry/endpoint?agent_id={ag1_id}",
+                headers={"Authorization": f"Bearer {tok_b}"},
+            )
+            assert r_b.status_code == 404
+
+            # 7. Critical Windows process termination blocked (403)
+            r_crit = client.post(
+                "/api/telemetry/process/action",
+                json={"pid": 4, "action": "kill", "device_id": ag1_id, "process_name": "csrss.exe"},
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert r_crit.status_code == 403
+
+            # 8. Valid process termination queued for enrolled device & delivered on next heartbeat
+            r_kill = client.post(
+                "/api/telemetry/process/action",
+                json={"pid": 4420, "action": "kill", "device_id": ag1_id, "process_name": "notepad.exe"},
+                headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            assert r_kill.status_code == 200
+            assert r_kill.json()["status"] == "queued"
+
+            hb2 = client.post(
+                "/api/agent/heartbeat",
+                json={"agent_id": ag1_id, "cpu_percent": 12.0, "memory_mb": 40.0},
+                headers={"X-Agent-Key": ag1_tok},
+            )
+            assert hb2.status_code == 200
+            cmds = hb2.json()["pending_commands"]
+            assert len(cmds) == 1
+            assert cmds[0]["pid"] == 4420
+            assert cmds[0]["action"] == "kill"
+
+            # 9. Agent reports command execution result
+            r_res = client.post(
+                "/api/agent/command-result",
+                json={"command_id": cmds[0]["command_id"], "pid": 4420, "status": "completed"},
+                headers={"X-Agent-Key": ag1_tok},
+            )
+            assert r_res.status_code == 200
+            assert ag2_id != ag1_id
+    finally:
+        db.query(EndpointAgent).filter(EndpointAgent.user_id.in_([user_a.id, user_b.id])).delete(synchronize_session=False)
+        db.query(User).filter(User.id.in_([user_a.id, user_b.id])).delete(synchronize_session=False)
+        db.commit()
+        db.close()

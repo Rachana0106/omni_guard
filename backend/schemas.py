@@ -210,6 +210,8 @@ class EmailVerificationResend(BaseModel):
 class ProcessActionRequest(BaseModel):
     pid: int
     action: str = "kill"
+    device_id: Optional[str] = None
+    process_name: Optional[str] = None
 
 
 class QuarantineActionRequest(BaseModel):
@@ -278,6 +280,13 @@ class AgentHeartbeatRequest(BaseModel):
     skipped_folders: Optional[Dict[str, str]] = None
     last_event_at: Optional[str] = None
     last_error: Optional[str] = None
+    ram_total_gb: Optional[float] = None
+    ram_used_gb: Optional[float] = None
+    disk_usage: Optional[Dict[str, Any]] = None
+    network_info: Optional[Dict[str, Any]] = None
+    processes: Optional[List[Dict[str, Any]]] = None
+    startup_apps: Optional[List[Dict[str, Any]]] = None
+    logged_in_user: Optional[str] = None
     last_scan_at: Optional[str] = None
 
 
