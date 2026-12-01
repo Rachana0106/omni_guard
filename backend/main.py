@@ -5516,7 +5516,13 @@ def seed_super_admins():
         # 1. Ensure master admin credential exists (Argon2id hash from env)
         admin_cred = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
         if not admin_cred:
-            initial_temp_pwd = os.getenv("OMNI_ADMIN_INITIAL_PASSWORD") or os.getenv("INITIAL_ADMIN_PASSWORD")
+            initial_temp_pwd = (
+                os.getenv("OMNI_ADMIN_INITIAL_PASSWORD")
+                or os.getenv("INITIAL_ADMIN_PASSWORD")
+                or os.getenv("MASTER_ADMIN_PASSWORD")
+                or os.getenv("ADMIN_PASSWORD")
+                or ""
+            ).strip()
             if initial_temp_pwd:
                 admin_cred = AdminCredential(
                     credential_key="master_admin_password",
@@ -5730,8 +5736,15 @@ class AdminLoginRequest(BaseModel):
 
 def _authenticate_single_admin(username_or_email: str, password: str, db: Session) -> Dict[str, Any]:
     ident = (username_or_email or "").strip().lower()
-    target_email = "admin@omni-guard.local" if ident in ("", "admin", "administrator", "admin@omni-guard.local") else ident
+    configured_username = os.getenv("ADMIN_USERNAME", "admin").strip().lower()
+    configured_email = os.getenv("ADMIN_EMAIL", "admin@omni-guard.local").strip().lower()
+    valid_aliases = {"", "admin", "administrator", "admin@omni-guard.local", configured_username, configured_email}
+    target_email = "admin@omni-guard.local" if ident in valid_aliases else ident
     admin_user = db.query(User).filter(User.email == target_email).first()
+
+    if not admin_user and target_email == "admin@omni-guard.local":
+        seed_super_admins()
+        admin_user = db.query(User).filter(User.email == target_email).first()
 
     if not admin_user or not is_authorized_super_admin(admin_user):
         raise HTTPException(

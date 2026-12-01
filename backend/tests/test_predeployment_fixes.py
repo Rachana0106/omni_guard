@@ -434,3 +434,68 @@ def test_cloud_enroll_local_guard_and_windows_folder_preservation(monkeypatch, t
         db.query(User).filter(User.id == u.id).delete()
         db.commit()
         db.close()
+
+
+def test_admin_console_auth_with_env_and_rbac_enforcement(monkeypatch):
+    from datetime import timedelta
+    from models import AdminCredential
+    from security import create_access_token, hash_password
+
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    normal_user, normal_tok = _make_user(db)
+    admin_row = db.query(User).filter(User.email == "admin@omni-guard.local").first()
+    cred_row = db.query(AdminCredential).filter(AdminCredential.credential_key == "master_admin_password").first()
+    orig_admin_hash = admin_row.password_hash if admin_row else None
+    orig_cred_hash = cred_row.password_hash if cred_row else None
+    orig_cred_temp = cred_row.is_temporary if cred_row else None
+
+    test_admin_pwd = "EnvAdminTestPass!2026"
+    try:
+        # Temporarily set admin credential hash to match test_admin_pwd and restore in finally
+        new_hash = hash_password(test_admin_pwd)
+        if admin_row:
+            admin_row.password_hash = new_hash
+        if cred_row:
+            cred_row.password_hash = new_hash
+            cred_row.is_temporary = 0
+        db.commit()
+
+        monkeypatch.setenv("ADMIN_USERNAME", "soc-admin")
+        monkeypatch.setenv("ADMIN_PASSWORD", test_admin_pwd)
+
+        with TestClient(main.app) as client:
+            # 1. Direct unauthenticated access rejected (401)
+            assert client.get("/api/admin/metrics").status_code == 401
+
+            # 2. Normal user JWT cannot access admin APIs (403)
+            assert client.get("/api/admin/metrics", headers={"Authorization": f"Bearer {normal_tok}"}).status_code == 403
+
+            # 3. Wrong admin password rejected (401)
+            r_bad = client.post("/api/admin/login", json={"username": "soc-admin", "password": "WrongPassword!1"})
+            assert r_bad.status_code == 401
+
+            # 4. Correct configured admin credentials succeed even when initiated from normal user session
+            r_ok = client.post("/api/admin/login", json={"username": "soc-admin", "password": test_admin_pwd})
+            assert r_ok.status_code == 200
+            admin_tok = r_ok.json()["access_token"]
+            assert admin_tok
+
+            # 5. Admin APIs succeed with short-lived admin session token
+            assert client.get("/api/admin/metrics", headers={"Authorization": f"Bearer {admin_tok}"}).status_code == 200
+
+            # 6. Expired admin token rejected (401)
+            exp_tok = create_access_token(
+                {"sub": str(admin_row.id), "email": "admin@omni-guard.local", "role": "admin", "admin_session": True},
+                expires_delta=timedelta(seconds=-10),
+            )
+            assert client.get("/api/admin/metrics", headers={"Authorization": f"Bearer {exp_tok}"}).status_code == 401
+    finally:
+        if admin_row and orig_admin_hash is not None:
+            admin_row.password_hash = orig_admin_hash
+        if cred_row and orig_cred_hash is not None:
+            cred_row.password_hash = orig_cred_hash
+            cred_row.is_temporary = orig_cred_temp
+        db.query(User).filter(User.id == normal_user.id).delete()
+        db.commit()
+        db.close()
