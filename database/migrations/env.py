@@ -9,14 +9,16 @@ from alembic import context
 
 import importlib.util
 
-# Ensure project root and backend are on sys.path
+# Ensure project root is available and backend/ is strictly first on sys.path
+# so `from database import ...` resolves to backend/database.py, not the database/ package.
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BACKEND_DIR = os.path.join(PROJECT_ROOT, "backend")
 
 if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-if BACKEND_DIR not in sys.path:
-    sys.path.insert(0, BACKEND_DIR)
+    sys.path.append(PROJECT_ROOT)
+if BACKEND_DIR in sys.path:
+    sys.path.remove(BACKEND_DIR)
+sys.path.insert(0, BACKEND_DIR)
 
 from database import Base, DATABASE_URL
 import models  # Register all SQLAlchemy models on the same Base

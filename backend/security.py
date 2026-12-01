@@ -17,7 +17,12 @@ _INSECURE_DEFAULT_SECRETS = {
 }
 
 _ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
-_RAW_JWT_SECRET = (os.getenv("JWT_SECRET") or os.getenv("SECRET_KEY") or "").strip()
+_RAW_JWT_SECRET = (
+    os.getenv("JWT_SECRET")
+    or os.getenv("JWT_SECRET_KEY")
+    or os.getenv("SECRET_KEY")
+    or ""
+).strip()
 
 if _ENVIRONMENT == "production":
     if _RAW_JWT_SECRET in _INSECURE_DEFAULT_SECRETS or len(_RAW_JWT_SECRET) < 32:
