@@ -20,10 +20,27 @@ if BACKEND_DIR in sys.path:
     sys.path.remove(BACKEND_DIR)
 sys.path.insert(0, BACKEND_DIR)
 
-from database import Base, DATABASE_URL
+from database import Base, DATABASE_URL, STRICT_POSTGRES_MODE
 import models  # Register all SQLAlchemy models on the same Base
 
-MIGRATION_URL = os.getenv("MIGRATION_DATABASE_URL", "").strip() or DATABASE_URL
+_RAW_MIGRATION_URL = os.getenv("MIGRATION_DATABASE_URL", "").strip()
+if _RAW_MIGRATION_URL:
+    if _RAW_MIGRATION_URL.startswith("postgres://"):
+        _RAW_MIGRATION_URL = _RAW_MIGRATION_URL.replace("postgres://", "postgresql+psycopg://", 1)
+    elif _RAW_MIGRATION_URL.startswith("postgresql://") and not (
+        _RAW_MIGRATION_URL.startswith("postgresql+psycopg://")
+        or _RAW_MIGRATION_URL.startswith("postgresql+psycopg2://")
+    ):
+        _RAW_MIGRATION_URL = _RAW_MIGRATION_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+    MIGRATION_URL = _RAW_MIGRATION_URL
+else:
+    MIGRATION_URL = DATABASE_URL
+
+if STRICT_POSTGRES_MODE and not MIGRATION_URL.startswith("postgresql"):
+    raise RuntimeError(
+        f"[OMNI-GUARD MIGRATION FATAL] Invalid migration database dialect '{MIGRATION_URL.split(':')[0]}'. "
+        "STRICT_POSTGRES_MODE is enabled; SQLite fallback is prohibited."
+    )
 
 config = context.config
 
@@ -56,10 +73,15 @@ def run_migrations_online() -> None:
     configuration = config.get_section(config.config_ini_section) or {}
     configuration["sqlalchemy.url"] = MIGRATION_URL
 
+    connect_args = {}
+    if MIGRATION_URL.startswith("postgresql+psycopg://") and ":6543" in MIGRATION_URL:
+        connect_args["prepare_threshold"] = None
+
     connectable = engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     is_sqlite = MIGRATION_URL.startswith("sqlite")

@@ -354,7 +354,9 @@ allowed_origins = [] if is_production else [
 if FRONTEND_URL and FRONTEND_URL.rstrip("/") not in allowed_origins:
     allowed_origins.append(FRONTEND_URL.rstrip("/"))
 
-raw_cors = os.getenv("CORS_ORIGINS", "")
+raw_cors = ",".join(
+    val for val in (os.getenv("CORS_ORIGINS", ""), os.getenv("ALLOWED_ORIGINS", "")) if val
+)
 for origin in raw_cors.split(","):
     cleaned = origin.strip().rstrip("/")
     if cleaned and cleaned not in allowed_origins:
@@ -366,11 +368,16 @@ _INSECURE_SESSION_SECRETS = {
     "omni-guard-super-secure-production-ready-key-32b",
     "omni-guard-jwt-token-signing-secret-key-32b",
 }
-_SESSION_SECRET = (os.getenv("SECRET_KEY") or "").strip()
+_SESSION_SECRET = (
+    os.getenv("SESSION_SECRET_KEY")
+    or os.getenv("SECRET_KEY")
+    or os.getenv("SESSION_SECRET")
+    or ""
+).strip()
 if is_production and (_SESSION_SECRET in _INSECURE_SESSION_SECRETS or len(_SESSION_SECRET) < 32):
     raise RuntimeError(
-        "[OMNI-GUARD SECURITY FATAL] A strong, non-default SECRET_KEY (minimum 32 characters) "
-        "must be configured when ENVIRONMENT=production."
+        "[OMNI-GUARD SECURITY FATAL] A strong, non-default SESSION_SECRET_KEY or SECRET_KEY "
+        "(minimum 32 characters) must be configured when ENVIRONMENT=production."
     )
 
 _EPHEMERAL_SESSION_SECRET = os.urandom(32).hex()
