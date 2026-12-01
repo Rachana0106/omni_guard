@@ -65,7 +65,7 @@ export function RealtimeProvider({ children }) {
         return;
       }
 
-      let streamUrl = "";
+      let streamUrl;
       try {
         const res = await fetch(`${API_BASE}/api/threats/stream-ticket`, {
           method: "POST",
