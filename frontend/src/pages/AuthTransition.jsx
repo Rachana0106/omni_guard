@@ -72,11 +72,8 @@ function AuthTransition() {
     const code = params.get("code");
     const oauthError = params.get("oauth_error");
 
-    if (code || oauthError) {
-      window.history.replaceState({}, "", "/auth-success");
-    }
-
     if (oauthError) {
+      window.history.replaceState({}, "", "/auth-success");
       Promise.resolve().then(() => {
         if (active) setAuthError(oauthError);
       });
@@ -94,9 +91,11 @@ function AuthTransition() {
           localStorage.removeItem("omniDemoActive");
           localStorage.removeItem("omniDemoExpiresAt");
           window.dispatchEvent(new Event("omni-auth-changed"));
-          startTransition();
+          window.history.replaceState({}, "", "/auth-success");
+          if (active) startTransition();
         })
         .catch((err) => {
+          window.history.replaceState({}, "", "/auth-success");
           if (!active) return;
           if (localStorage.getItem("omniToken") && localStorage.getItem("omniLoggedIn") === "true") {
             startTransition();

@@ -30,6 +30,7 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
     last_login_at = Column(DateTime, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True, index=True)
     phone = Column(String(50), nullable=True)
     organization = Column(String(255), default="OMNI Defense Cyber Command", nullable=True)
     location = Column(String(255), default="Ahmedabad, India", nullable=True)
@@ -734,3 +735,46 @@ class RevokedToken(Base):
     user_id = Column(Integer, nullable=True, index=True)
     revoked_at = Column(Float, nullable=False)
     expires_at = Column(Float, nullable=False, index=True)
+
+
+class AuthVerificationCode(Base):
+    __tablename__ = "auth_verification_codes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), nullable=False, index=True)
+    purpose = Column(String(32), nullable=False, index=True)  # "email_verify" | "password_reset"
+    code_hash = Column(String(64), nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)
+    sent_at = Column(Float, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AuthRateLimitBucket(Base):
+    __tablename__ = "auth_rate_limits"
+
+    id = Column(Integer, primary_key=True, index=True)
+    bucket_key = Column(String(128), unique=True, nullable=False, index=True)
+    attempts_json = Column(Text, default="[]", nullable=False)
+    updated_at = Column(Float, nullable=False, index=True)
+
+
+class UserFeedback(Base):
+    __tablename__ = "user_feedback"
+
+    id = Column(Integer, primary_key=True, index=True)
+    feedback_uid = Column(String(32), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_name = Column(String(120), nullable=False)
+    user_email = Column(String(180), nullable=False, index=True)
+    category = Column(String(80), nullable=False)
+    subject = Column(String(180), nullable=False)
+    message = Column(Text, nullable=False)
+    rating = Column(Integer, nullable=True)
+    status = Column(String(32), default="Pending", nullable=False, index=True)  # Pending | Reviewed | Resolved
+    is_read = Column(Integer, default=0, nullable=False, index=True)
+    admin_notes = Column(Text, default="", nullable=False)
+    read_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

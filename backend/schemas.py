@@ -344,24 +344,31 @@ class NotificationMarkReadRequest(BaseModel):
 # PHONE INTELLIGENCE & TELECOM PROFILING SCHEMAS
 # -------------------------------------------------------------
 class PhoneLookupRequest(BaseModel):
-    phone_number: str = Field(..., min_length=3, max_length=30)
+    phone_number: str = Field(..., min_length=1, max_length=30)
     default_region: Optional[str] = "IN"
 
 
 class PhoneLookupResponse(BaseModel):
     valid: bool
+    possible: bool = False
+    is_possible: bool = False
     number_submitted: str
     normalized_e164: Optional[str] = None
+    formatted_international: Optional[str] = None
+    international_format: Optional[str] = None
     masked_number: str
     country_code: Optional[str] = None
     country_name: Optional[str] = None
+    calling_code: Optional[str] = None
     carrier: Optional[str] = None
     line_type: Optional[str] = None
+    geographic_description: Optional[str] = None
     geographic_circle: Optional[str] = None
+    time_zones: List[str] = []
     timezone: Optional[str] = None
     risk_score: int = 0
-    risk_tag: str = "Standard (Nominal)"
-    reputation_status: str = "CLEAN"
+    risk_tag: str = "No Community Spam Reports"
+    reputation_status: str = "NO_REPORTS"
     community_spam_reports: int = 0
     source: str
     source_status: str

@@ -16,6 +16,7 @@ import {
   X,
   ExternalLink,
   Square,
+  Phone,
 } from "lucide-react";
 import "./VoiceProtection.css";
 import { API_BASE, getAuthHeaders } from "../services/api";
@@ -58,6 +59,13 @@ function VoiceProtection() {
   // 3. Transcript Text state
   const [transcriptText, setTranscriptText] = useState("");
   const [transcriptCallerId, setTranscriptCallerId] = useState("");
+
+  // 3b. Standalone Caller Phone Intelligence Lookup state
+  const [phoneLookupInput, setPhoneLookupInput] = useState("");
+  const [phoneLookupRegion, setPhoneLookupRegion] = useState("IN");
+  const [phoneLookupLoading, setPhoneLookupLoading] = useState(false);
+  const [phoneLookupError, setPhoneLookupError] = useState("");
+  const [phoneLookupResult, setPhoneLookupResult] = useState(null);
 
   // 4. Recent Analysis History state (DB paginated)
   const [conversations, setConversations] = useState([]);
@@ -218,6 +226,27 @@ function VoiceProtection() {
     setIsRecording(false);
   };
 
+  const fetchCallerPhoneIntel = async (rawCaller) => {
+    const cleaned = (rawCaller || "").trim();
+    if (!cleaned || ["unknown", "anonymous", "restricted"].includes(cleaned.toLowerCase())) {
+      return null;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/voice/phone-intelligence/lookup`, {
+        method: "POST",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          phone_number: cleaned,
+          default_region: phoneLookupRegion || "IN",
+        }),
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  };
+
   const handleAnalyze = async (e) => {
     e.preventDefault();
     if (isAnalyzing) return;
@@ -230,23 +259,30 @@ function VoiceProtection() {
       }
       setIsAnalyzing(true);
       try {
+        const callerVal = uploadCallerId.trim() || "Unknown";
         const formData = new FormData();
         formData.append("file", uploadedFile);
         formData.append("title", uploadedFile.name);
         formData.append("source_type", "upload");
-        formData.append("caller_id", uploadCallerId.trim() || "Unknown");
+        formData.append("caller_id", callerVal);
         formData.append("language", uploadLanguage);
 
-        const res = await fetch(`${API_BASE}/api/voice/upload`, {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: formData,
-        });
+        const [res, intelRes] = await Promise.all([
+          fetch(`${API_BASE}/api/voice/upload`, {
+            method: "POST",
+            headers: getAuthHeaders(),
+            body: formData,
+          }),
+          fetchCallerPhoneIntel(callerVal),
+        ]);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.detail || "Audio analysis failed.");
         }
-        setAnalysisResult(data);
+        setAnalysisResult({
+          ...data,
+          phone_intelligence: intelRes || data.phone_intelligence || null,
+        });
         setHistoryPage(1);
         fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
       } catch (err) {
@@ -264,6 +300,7 @@ function VoiceProtection() {
       }
       setIsAnalyzing(true);
       try {
+        const callerVal = micCallerId.trim() || "Unknown";
         const ext = recordedBlob.type.includes("ogg") ? "ogg" : "webm";
         const fileObj = new File([recordedBlob], `mic_recording_${Date.now()}.${ext}`, {
           type: recordedBlob.type || "audio/webm",
@@ -272,19 +309,25 @@ function VoiceProtection() {
         formData.append("file", fileObj);
         formData.append("title", `Microphone Recording (${formatDuration(recordingSeconds)})`);
         formData.append("source_type", "microphone");
-        formData.append("caller_id", micCallerId.trim() || "Unknown");
+        formData.append("caller_id", callerVal);
         formData.append("language", uploadLanguage);
 
-        const res = await fetch(`${API_BASE}/api/voice/upload`, {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: formData,
-        });
+        const [res, intelRes] = await Promise.all([
+          fetch(`${API_BASE}/api/voice/upload`, {
+            method: "POST",
+            headers: getAuthHeaders(),
+            body: formData,
+          }),
+          fetchCallerPhoneIntel(callerVal),
+        ]);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.detail || "Microphone recording analysis failed.");
         }
-        setAnalysisResult(data);
+        setAnalysisResult({
+          ...data,
+          phone_intelligence: intelRes || data.phone_intelligence || null,
+        });
         setHistoryPage(1);
         fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
       } catch (err) {
@@ -303,21 +346,28 @@ function VoiceProtection() {
       }
       setIsAnalyzing(true);
       try {
-        const res = await fetch(`${API_BASE}/api/voice/analyze-transcript`, {
-          method: "POST",
-          headers: getAuthHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({
-            transcript: cleaned,
-            caller_id: transcriptCallerId.trim() || "Unknown",
-            title: "Transcript Evaluation",
-            source_type: "transcript",
+        const callerVal = transcriptCallerId.trim() || "Unknown";
+        const [res, intelRes] = await Promise.all([
+          fetch(`${API_BASE}/api/voice/analyze-transcript`, {
+            method: "POST",
+            headers: getAuthHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              transcript: cleaned,
+              caller_id: callerVal,
+              title: "Transcript Evaluation",
+              source_type: "transcript",
+            }),
           }),
-        });
+          fetchCallerPhoneIntel(callerVal),
+        ]);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.detail || "Transcript analysis failed.");
         }
-        setAnalysisResult(data);
+        setAnalysisResult({
+          ...data,
+          phone_intelligence: intelRes || data.phone_intelligence || null,
+        });
         setHistoryPage(1);
         fetchHistory(1, historyPageSize, historyRiskFilter, historySearch);
       } catch (err) {
@@ -325,6 +375,41 @@ function VoiceProtection() {
       } finally {
         setIsAnalyzing(false);
       }
+    }
+  };
+
+  const handlePhoneLookup = async (e) => {
+    e.preventDefault();
+    setPhoneLookupError("");
+    const trimmed = phoneLookupInput.trim();
+    if (!trimmed) {
+      setPhoneLookupError("Please enter a phone number to analyze.");
+      setPhoneLookupResult(null);
+      return;
+    }
+    setPhoneLookupLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/voice/phone-intelligence/lookup`, {
+        method: "POST",
+        headers: {
+          ...getAuthHeaders(),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          phone_number: trimmed,
+          default_region: phoneLookupRegion || "IN",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || "Unable to analyze phone number.");
+      }
+      setPhoneLookupResult(data);
+    } catch (err) {
+      setPhoneLookupError(err.message || "Phone intelligence lookup failed.");
+      setPhoneLookupResult(null);
+    } finally {
+      setPhoneLookupLoading(false);
     }
   };
 
@@ -680,6 +765,17 @@ function VoiceProtection() {
             </div>
 
             <div className="result-block">
+              <label>CALLER PHONE INTELLIGENCE</label>
+              {analysisResult.phone_intelligence ? (
+                <PhoneIntelligencePanel intel={analysisResult.phone_intelligence} />
+              ) : (
+                <p className="muted-copy">
+                  No caller number was provided for this analysis. Enter a caller number to inspect Google libphonenumber metadata.
+                </p>
+              )}
+            </div>
+
+            <div className="result-block">
               <label>RECOMMENDED SAFETY ACTION</label>
               <ul className="plain-list">
                 {(analysisResult.recommendations || []).map((rec, idx) => (
@@ -702,6 +798,66 @@ function VoiceProtection() {
             )}
           </section>
         )}
+
+        {/* C2. CALLER PHONE INTELLIGENCE (GOOGLE LIBPHONENUMBER LOCAL METADATA) */}
+        <section className="voice-card" data-testid="phone-intel-section">
+          <div className="history-header" style={{ marginBottom: "14px" }}>
+            <div>
+              <h3>Caller Number Intelligence</h3>
+              <p className="muted-copy" style={{ marginTop: "4px" }}>
+                Local numbering metadata analysis powered by Google libphonenumber (no external lookups).
+              </p>
+            </div>
+            <span className="score-pill">Google libphonenumber (local metadata)</span>
+          </div>
+
+          <form onSubmit={handlePhoneLookup} className="phone-lookup-form">
+            <input
+              type="text"
+              className="voice-input"
+              placeholder="Enter phone number (e.g. +919876543210, +14155550199, or 9876543210)"
+              value={phoneLookupInput}
+              onChange={(e) => setPhoneLookupInput(e.target.value)}
+              aria-label="Phone number for Google libphonenumber lookup"
+            />
+            <select
+              className="voice-select"
+              value={phoneLookupRegion}
+              onChange={(e) => setPhoneLookupRegion(e.target.value)}
+              aria-label="Default region"
+            >
+              <option value="IN">Region: IN (+91)</option>
+              <option value="US">Region: US (+1)</option>
+              <option value="GB">Region: GB (+44)</option>
+              <option value="AU">Region: AU (+61)</option>
+              <option value="CA">Region: CA (+1)</option>
+              <option value="AE">Region: AE (+971)</option>
+              <option value="SG">Region: SG (+65)</option>
+            </select>
+            <button
+              type="submit"
+              className="btn-primary-voice"
+              disabled={phoneLookupLoading}
+              style={{ width: "auto", padding: "0 18px" }}
+            >
+              <Phone size={15} />
+              <span>{phoneLookupLoading ? "Analyzing..." : "Analyze Number"}</span>
+            </button>
+          </form>
+
+          {phoneLookupError && (
+            <div className="voice-error-banner" role="alert" style={{ marginTop: "12px" }}>
+              <AlertTriangle size={16} />
+              <span>{phoneLookupError}</span>
+            </div>
+          )}
+
+          {phoneLookupResult && (
+            <div style={{ marginTop: "16px" }}>
+              <PhoneIntelligencePanel intel={phoneLookupResult} />
+            </div>
+          )}
+        </section>
 
         {/* D. RECENT ANALYSIS HISTORY */}
         <section className="voice-card">
@@ -899,6 +1055,88 @@ function VoiceProtection() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function PhoneIntelligencePanel({ intel }) {
+  if (!intel) return null;
+  const tzDisplay =
+    Array.isArray(intel.time_zones) && intel.time_zones.length > 0
+      ? intel.time_zones.join(", ")
+      : intel.timezone || "Not available";
+  const isPossible = intel.possible ?? intel.is_possible;
+  const intlFmt = intel.formatted_international || intel.international_format || "Not available";
+
+  return (
+    <div className="phone-intel-panel" data-testid="phone-intel-panel">
+      <div className="phone-intel-badges">
+        <span className={`risk-badge ${intel.valid ? "risk-safe" : "risk-medium"}`}>
+          {intel.valid ? "Valid Number" : "Invalid Number"}
+        </span>
+        <span className={`risk-badge ${isPossible ? "risk-safe" : "risk-high"}`}>
+          {isPossible ? "Possible Format" : "Not Possible"}
+        </span>
+        <span className="score-pill">{intel.source || "Google libphonenumber (local metadata)"}</span>
+      </div>
+
+      {intel.raw_provider_notes && (
+        <p className="phone-intel-note">{intel.raw_provider_notes}</p>
+      )}
+
+      <div className="phone-intel-grid">
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Submitted Number</span>
+          <strong>{intel.number_submitted || "Not provided"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Normalized E.164</span>
+          <strong>{intel.normalized_e164 || "Not available"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">International Format</span>
+          <strong>{intlFmt}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Masked Number</span>
+          <strong>{intel.masked_number || "Not available"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Country &amp; Region</span>
+          <strong>
+            {intel.country_name || "Not available"}
+            {intel.country_code ? ` (${intel.country_code})` : ""}
+          </strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Calling Code</span>
+          <strong>{intel.calling_code || "Not available"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Number Type</span>
+          <strong>{intel.line_type || "Unknown"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Geographic Description</span>
+          <strong>{intel.geographic_description || intel.geographic_circle || "Not available"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Time Zones</span>
+          <strong>{tzDisplay}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Original Carrier Allocation (Metadata)</span>
+          <strong>{intel.carrier || "Not available"}</strong>
+        </div>
+        <div className="phone-intel-item">
+          <span className="phone-intel-label">Community Spam Reports (Local DB)</span>
+          <strong>{intel.community_spam_reports ?? 0}</strong>
+        </div>
+      </div>
+
+      {intel.limitations_disclaimer && (
+        <p className="phone-intel-disclaimer">{intel.limitations_disclaimer}</p>
+      )}
     </div>
   );
 }

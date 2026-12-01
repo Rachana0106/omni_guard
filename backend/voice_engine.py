@@ -65,9 +65,15 @@ def save_audio_securely(file_bytes: bytes, original_filename: str) -> Dict[str, 
     unique_id = str(uuid.uuid4())
     stored_filename = f"{unique_id}{ext}"
     target_path = os.path.join(VOICE_UPLOAD_DIR, stored_filename)
+    rel_path = os.path.join("uploads", "voice", stored_filename)
 
-    with open(target_path, "wb") as f:
-        f.write(file_bytes)
+    import storage_service
+    stored_ref = storage_service.put_bytes(
+        object_key=f"voice/{stored_filename}",
+        data=file_bytes,
+        content_type=f"audio/{ext.lstrip('.') or 'wav'}",
+        local_path=target_path,
+    )
 
     # Compute sha256 checksum
     file_hash = hashlib.sha256(file_bytes).hexdigest()
@@ -76,7 +82,7 @@ def save_audio_securely(file_bytes: bytes, original_filename: str) -> Dict[str, 
         "uuid": unique_id,
         "stored_filename": stored_filename,
         "absolute_path": target_path,
-        "relative_path": os.path.join("uploads", "voice", stored_filename),
+        "relative_path": stored_ref if stored_ref.startswith("supabase://") else rel_path,
         "file_size": len(file_bytes),
         "extension": ext.lstrip("."),
         "sha256": file_hash
@@ -492,72 +498,43 @@ def analyze_voice_security(
 # =====================================================================
 def profile_caller_number(caller: str, default_region: str = "IN") -> Dict[str, Any]:
     """
-    Parses phone numbers using Google's libphonenumber port (`phonenumbers`).
-    Extracts carrier name, geographic circle / location, timezone, and line classification.
+    Parses phone numbers using Google's libphonenumber port (`phonenumbers`) locally.
+    Extracts carrier allocation metadata, geographic description, time zones, and line classification
+    without fabricating unavailable fields or making external requests.
     """
-    if not caller or caller.strip() in ("Unknown", "Anonymous", "Restricted"):
+    from phone_intelligence import phone_intel_service
+
+    cleaned = (caller or "").strip()
+    if not cleaned or cleaned.lower() in ("unknown", "anonymous", "restricted"):
         return {
-            "number": "Unknown / Blocked",
+            "number": "Not provided",
             "is_valid": False,
-            "carrier": "Unassigned / Private Line",
-            "location": "Global / Unassigned",
-            "timezone": "UTC",
-            "line_type": "UNKNOWN",
-            "risk_tag": "Suspicious (Caller ID Masked)"
+            "is_possible": False,
+            "carrier": "Not available",
+            "location": "Not available",
+            "timezone": "Not available",
+            "line_type": "Unknown",
+            "risk_tag": "No caller number provided",
         }
 
-    cleaned = caller.strip()
-    result = {
-        "number": cleaned,
-        "is_valid": False,
-        "carrier": "Unknown Carrier",
-        "location": "Global Interconnect",
-        "timezone": "UTC",
-        "line_type": "UNKNOWN",
-        "risk_tag": "Standard"
+    intel = phone_intel_service.analyze_sync(cleaned, default_region=default_region)
+    return {
+        "number": intel.number_submitted,
+        "formatted_e164": intel.normalized_e164,
+        "formatted_international": intel.international_format,
+        "is_valid": intel.valid,
+        "is_possible": intel.is_possible,
+        "country_code": intel.country_code,
+        "country_name": intel.country_name,
+        "calling_code": intel.calling_code,
+        "carrier": intel.carrier,
+        "location": intel.geographic_description,
+        "timezone": intel.timezone,
+        "time_zones": intel.time_zones,
+        "line_type": intel.line_type,
+        "source": intel.source,
+        "risk_tag": intel.risk_tag,
     }
-
-    try:
-        parsed = phonenumbers.parse(cleaned, default_region)
-        if phonenumbers.is_valid_number(parsed):
-            result["is_valid"] = True
-            result["formatted_e164"] = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
-            result["formatted_international"] = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
-            
-            c_name = carrier.name_for_number(parsed, "en")
-            geo_desc = geocoder.description_for_number(parsed, "en")
-            t_zones = timezone.time_zones_for_number(parsed)
-            n_type = phonenumbers.number_type(parsed)
-
-            result["carrier"] = c_name or "Virtual Line / Local Exchange"
-            result["location"] = geo_desc or "National Telecom Circle"
-            result["timezone"] = t_zones[0] if t_zones else "UTC"
-
-            type_map = {
-                PhoneNumberType.MOBILE: "MOBILE",
-                PhoneNumberType.FIXED_LINE: "FIXED_LINE",
-                PhoneNumberType.FIXED_LINE_OR_MOBILE: "FIXED_OR_MOBILE",
-                PhoneNumberType.TOLL_FREE: "TOLL_FREE",
-                PhoneNumberType.PREMIUM_RATE: "PREMIUM_RATE",
-                PhoneNumberType.VOIP: "VOIP",
-                PhoneNumberType.PERSONAL_NUMBER: "PERSONAL_NUMBER",
-                PhoneNumberType.PAGER: "PAGER",
-                PhoneNumberType.UAN: "UNIVERSAL_ACCESS_NUMBER",
-                PhoneNumberType.VOICEMAIL: "VOICEMAIL",
-                PhoneNumberType.UNKNOWN: "UNKNOWN"
-            }
-            result["line_type"] = type_map.get(n_type, "UNKNOWN")
-
-            if result["line_type"] in ("VOIP", "PREMIUM_RATE") or not c_name:
-                result["risk_tag"] = "High Risk (Virtual / Untracked VoIP Trunk)"
-        else:
-            result["location"] = "Invalid E.164 Number Format"
-            result["risk_tag"] = "Suspicious (Number Format Malformed)"
-    except Exception:
-        result["location"] = "Spoofed or Non-Standard Number"
-        result["risk_tag"] = "Suspicious (Parse Error)"
-
-    return result
 
 
 # =====================================================================

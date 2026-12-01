@@ -28,3 +28,12 @@ To remove:
 ```bat
 schtasks /Delete /TN "OMNI-GUARD-Endpoint-Agent" /F
 ```
+
+## 5. Production Cloud Re-Enrollment (Render + Supabase)
+Local SQLite enrollment tokens do **not** transfer to a fresh cloud PostgreSQL database. After deploying the backend to Render:
+1. Sign in to your hosted OMNI-GUARD web app and copy your JWT access token (or enroll via Threat Center).
+2. Re-enroll the Windows agent against the hosted HTTPS backend URL:
+```bat
+..\backend\.venv\Scripts\python.exe agent.py --enroll --token <YOUR_PRODUCTION_JWT> --backend https://<your-render-backend>.onrender.com
+```
+3. Start the local Windows agent (`start_agent.bat`). Note that in cloud mode (`ENVIRONMENT=production` or Linux host), dashboard **Start/Stop/Restart** process controls return `unsupported_in_cloud` and must be run locally on the protected Windows endpoint.

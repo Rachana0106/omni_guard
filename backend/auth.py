@@ -10,6 +10,9 @@ from security import decode_access_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
+# Single source of truth for user online presence timeout (2 minutes)
+ONLINE_PRESENCE_TIMEOUT_SECONDS = 120
+
 ROLE_PERMISSIONS: Dict[str, List[str]] = {
     "Admin": [
         "engine_control",
@@ -85,6 +88,11 @@ def extract_token_from_request(request: Request, bearer_token: Optional[str] = N
     if query_token:
         return query_token.strip()
 
+    if request.url.path.startswith("/api/admin"):
+        admin_cookie = request.cookies.get("omni_admin_session")
+        if admin_cookie:
+            return admin_cookie.strip()
+
     return None
 
 
@@ -143,16 +151,26 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if (user.account_status or "").lower() == "suspended":
+    if (user.account_status or "").lower() in ("suspended", "blocked"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Your operator account has been suspended by an administrator.",
+            detail="Your operator account has been blocked/suspended by an administrator.",
         )
     if (user.account_status or "").lower() == "deactivated":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your operator account has been deactivated.",
         )
+
+    # Update lightweight online presence timestamp (throttled to 30s)
+    try:
+        from datetime import datetime
+        now_dt = datetime.utcnow()
+        if not user.last_seen_at or (now_dt - user.last_seen_at).total_seconds() >= 30:
+            user.last_seen_at = now_dt
+            db.commit()
+    except Exception:
+        db.rollback()
 
     return user
 

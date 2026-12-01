@@ -12,6 +12,7 @@ import {
   Monitor,
   Settings as SettingsIcon,
   ShieldAlert,
+  ShieldCheck,
   User as UserIcon,
   X,
 } from "lucide-react";
@@ -184,6 +185,15 @@ export default function Sidebar({ isOpen = false, onClose = () => {} }) {
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {user.name ? `Profile (${user.name})` : "Profile"}
             </span>
+          </button>
+          <button
+            className={`nav-item ${isActive("/admin") ? "active" : ""}`}
+            onClick={() => go("/admin")}
+            type="button"
+            data-testid="sidebar-admin-btn"
+          >
+            <ShieldCheck size={16} />
+            <span>Admin</span>
           </button>
           <button
             className="nav-item nav-item-logout"

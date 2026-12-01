@@ -307,10 +307,18 @@ function FileProtection() {
             <div className="file-telemetry-card">
               <div className="verdict-banner">
                 <div
-                  className={`verdict-score-box ${scanResult.riskScore >= 70 ? "risk-high" : scanResult.riskScore >= 40 ? "risk-med" : "risk-low"}`}
+                  className={`verdict-score-box ${
+                    scanResult.is_incomplete
+                      ? "risk-med"
+                      : scanResult.riskScore >= 60
+                      ? "risk-high"
+                      : scanResult.riskScore >= 20
+                      ? "risk-med"
+                      : "risk-low"
+                  }`}
                 >
                   <span>RISK INDEX</span>
-                  <strong>{scanResult.riskScore}/100</strong>
+                  <strong>{scanResult.is_incomplete ? "Uncertain" : `${scanResult.riskScore}/100`}</strong>
                 </div>
                 <div className="verdict-text">
                   <span

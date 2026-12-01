@@ -11,8 +11,19 @@ if BACKEND_DIR not in sys.path:
 
 import main
 from database import SessionLocal
-from models import User, UserSetting
+from models import AuthRateLimitBucket, User, UserSetting
 from security import create_access_token
+
+
+def _clear_testclient_rate_limit():
+    db = SessionLocal()
+    try:
+        db.query(AuthRateLimitBucket).filter(AuthRateLimitBucket.bucket_key == "auth:testclient").delete()
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
 
 
 @pytest.fixture(autouse=True)
@@ -20,10 +31,12 @@ def reset_rate_limits():
     main.AUTH_RATE_LIMITS.clear()
     main.RESET_VERIFICATION_CODES.clear()
     main.EMAIL_VERIFICATION_CODES.clear()
+    _clear_testclient_rate_limit()
     yield
     main.AUTH_RATE_LIMITS.clear()
     main.RESET_VERIFICATION_CODES.clear()
     main.EMAIL_VERIFICATION_CODES.clear()
+    _clear_testclient_rate_limit()
 
 
 @pytest.fixture

@@ -1,0 +1,179 @@
+import os
+import sys
+import time
+import uuid
+import pytest
+from fastapi.testclient import TestClient
+
+BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+
+import main
+import storage_service
+from database import Base, SessionLocal, engine
+from models import AuthRateLimitBucket, AuthVerificationCode, MalwareScan, User, UserSetting
+from security import create_access_token, hash_password
+
+
+def _make_user(db, verified: int = 1) -> tuple[User, str]:
+    suffix = uuid.uuid4().hex[:8]
+    u = User(
+        name=f"PreDeploy {suffix}",
+        email=f"predeploy_{suffix}@example.com",
+        role="user",
+        account_status="active",
+        is_verified=verified,
+        auth_provider="local",
+        password_hash=hash_password("StrongPass!2026"),
+    )
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    tok = create_access_token({"sub": str(u.id), "email": u.email, "role": "user"})
+    return u, tok
+
+
+def test_sse_ticket_single_use_and_expiry():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    u, tok = _make_user(db)
+    try:
+        with TestClient(main.app) as client:
+            assert client.post("/api/threats/stream-ticket").status_code == 401
+
+            r_t1 = client.post("/api/threats/stream-ticket", headers={"Authorization": f"Bearer {tok}"})
+            assert r_t1.status_code == 200
+            ticket = r_t1.json()["ticket"]
+            assert ticket in main.SSE_STREAM_TICKETS
+
+            # Expired ticket rejected
+            main.SSE_STREAM_TICKETS[ticket]["expires_at"] = time.time() - 5
+            r_exp = client.get(f"/api/threats/stream?ticket={ticket}")
+            assert r_exp.status_code == 401
+
+            # Fresh ticket consumed once, replay rejected
+            r_t2 = client.post("/api/threats/stream-ticket", headers={"Authorization": f"Bearer {tok}"})
+            ticket2 = r_t2.json()["ticket"]
+            assert ticket2 in main.SSE_STREAM_TICKETS
+            # Simulate consumption as done in stream_threat_events
+            consumed = main.SSE_STREAM_TICKETS.pop(ticket2, None)
+            assert consumed is not None
+            r_replay = client.get(f"/api/threats/stream?ticket={ticket2}")
+            assert r_replay.status_code == 401
+    finally:
+        db.query(User).filter(User.id == u.id).delete()
+        db.commit()
+        db.close()
+
+
+def test_storage_service_local_supabase_and_failure_safety(monkeypatch):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    u, tok = _make_user(db)
+    try:
+        # 1. Path traversal blocked
+        with pytest.raises(storage_service.StorageBackendError):
+            storage_service.put_bytes("../../escape.bin", b"bad")
+
+        # 2. Supabase mode with missing env fails safely
+        monkeypatch.setenv("STORAGE_BACKEND", "supabase")
+        monkeypatch.delenv("SUPABASE_URL", raising=False)
+        monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+        with pytest.raises(storage_service.StorageBackendError):
+            storage_service.put_bytes("malware/1/sample.bin", b"MZtest")
+
+        # 3. Upload endpoint returns 503 and does not create MalwareScan if storage fails
+        before_count = db.query(MalwareScan).filter(MalwareScan.user_id == u.id).count()
+        with TestClient(main.app) as client:
+            r_up = client.post(
+                "/api/malware-analysis/upload",
+                headers={"Authorization": f"Bearer {tok}"},
+                files={"file": ("sample.exe", b"MZ" + b"\x00" * 64, "application/octet-stream")},
+            )
+            assert r_up.status_code == 503
+        after_count = db.query(MalwareScan).filter(MalwareScan.user_id == u.id).count()
+        assert after_count == before_count
+    finally:
+        monkeypatch.setenv("STORAGE_BACKEND", "local")
+        db.query(User).filter(User.id == u.id).delete()
+        db.commit()
+        db.close()
+
+
+def test_persistent_verification_codes_and_rate_limits():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    email = f"persist_{uuid.uuid4().hex[:8]}@example.com"
+    try:
+        with TestClient(main.app) as client:
+            r_sig = client.post("/auth/signup", json={
+                "name": "Persist User",
+                "email": email,
+                "password": "StrongPassword!2026",
+            })
+            assert r_sig.status_code == 200, r_sig.text
+            code = main.EMAIL_VERIFICATION_CODES[email]["code"]
+
+            # Verify DB stores SHA-256 hash, NOT raw 6-digit code
+            row = db.query(AuthVerificationCode).filter(
+                AuthVerificationCode.email == email,
+                AuthVerificationCode.purpose == "email_verify",
+            ).first()
+            assert row is not None
+            assert row.code_hash != code
+            assert len(row.code_hash) == 64
+
+            # Simulate server restart by clearing in-memory dicts
+            main.EMAIL_VERIFICATION_CODES.clear()
+            main.AUTH_RATE_LIMITS.clear()
+
+            # Cooldown still enforced from DB after memory clear
+            r_cool = client.post("/auth/resend-verification", json={"email": email})
+            assert r_cool.status_code == 429
+
+            # Verification still succeeds from DB after memory clear
+            r_ver = client.post("/auth/verify-email", json={"email": email, "code": code})
+            assert r_ver.status_code == 200
+            assert r_ver.json()["user"]["is_verified"] == 1
+
+            # Replay rejected
+            r_rep = client.post("/auth/verify-email", json={"email": email, "code": code})
+            assert r_rep.status_code == 400
+
+            # Rate limit bucket persisted in DB
+            ip = "198.51.100.42"
+            db.query(AuthRateLimitBucket).filter(AuthRateLimitBucket.bucket_key == f"auth:{ip}").delete()
+            db.commit()
+            main.check_auth_rate_limit(ip, limit=2, window_seconds=60, db=db)
+            main.AUTH_RATE_LIMITS.clear()
+            main.check_auth_rate_limit(ip, limit=2, window_seconds=60, db=db)
+            main.AUTH_RATE_LIMITS.clear()
+            with pytest.raises(Exception):
+                main.check_auth_rate_limit(ip, limit=2, window_seconds=60, db=db)
+    finally:
+        db.query(AuthVerificationCode).filter(AuthVerificationCode.email == email).delete()
+        db.query(AuthRateLimitBucket).filter(AuthRateLimitBucket.bucket_key == "auth:198.51.100.42").delete()
+        u_row = db.query(User).filter(User.email == email).first()
+        if u_row:
+            db.query(UserSetting).filter(UserSetting.user_id == u_row.id).delete()
+            db.delete(u_row)
+        db.commit()
+        db.close()
+
+
+def test_cloud_mode_agent_process_guards(monkeypatch):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    u, tok = _make_user(db)
+    try:
+        monkeypatch.setattr(main, "is_production", True)
+        with TestClient(main.app) as client:
+            for ep in ("/api/agent/launch", "/api/agent/stop", "/api/agent/restart"):
+                r = client.post(ep, headers={"Authorization": f"Bearer {tok}"})
+                assert r.status_code == 200
+                assert r.json()["status"] == "unsupported_in_cloud"
+    finally:
+        db.query(User).filter(User.id == u.id).delete()
+        db.commit()
+        db.close()

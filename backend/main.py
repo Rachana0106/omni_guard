@@ -23,7 +23,7 @@ import psutil
 import phonenumbers
 from phonenumbers import geocoder, carrier, timezone as phone_timezone
 import asyncio
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, FileResponse, StreamingResponse, HTMLResponse
 from pydantic import BaseModel, EmailStr
@@ -58,7 +58,7 @@ ENV_PATH = os.path.join(CURRENT_DIR, ".env")
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 # Import database and security modules
-from database import Base, engine, get_db, verify_connection, get_database_info
+from database import Base, engine, get_db, SessionLocal, verify_connection, get_database_info
 from models import (
     User,
     UserSetting,
@@ -76,6 +76,8 @@ from models import (
     EndpointEvent,
     OAuthHandoffCode,
     RevokedToken,
+    AuthVerificationCode,
+    AuthRateLimitBucket,
     QuarantineRecord,
     AdminCredential,
     PhoneInvestigation,
@@ -145,6 +147,7 @@ from auth import (
     extract_token_from_request,
     log_audit_event,
     ROLE_PERMISSIONS,
+    ONLINE_PRESENCE_TIMEOUT_SECONDS,
     AUTHORIZED_SUPER_ADMIN_EMAILS,
     AUTHORIZED_SUPER_ADMIN_IDS,
     is_authorized_super_admin
@@ -401,16 +404,51 @@ app.add_middleware(
 
 AUTH_RATE_LIMITS: Dict[str, List[float]] = {}
 
-def check_auth_rate_limit(client_ip: str, limit: int = 25, window_seconds: int = 60):
+def check_auth_rate_limit(client_ip: str, limit: int = 25, window_seconds: int = 60, db: Optional[Session] = None):
     now = time.time()
-    attempts = AUTH_RATE_LIMITS.setdefault(client_ip, [])
-    AUTH_RATE_LIMITS[client_ip] = [t for t in attempts if now - t < window_seconds]
-    if len(AUTH_RATE_LIMITS[client_ip]) >= limit:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many authentication attempts. Please wait before retrying."
-        )
-    AUTH_RATE_LIMITS[client_ip].append(now)
+    bucket_key = f"auth:{client_ip}"
+    own_db = db is None
+    session = SessionLocal() if own_db else db
+    try:
+        row = session.query(AuthRateLimitBucket).filter(AuthRateLimitBucket.bucket_key == bucket_key).first()
+        attempts: List[float] = []
+        if row and row.attempts_json:
+            try:
+                attempts = [float(t) for t in json.loads(row.attempts_json) if now - float(t) < window_seconds]
+            except Exception:
+                attempts = []
+        if len(attempts) >= limit:
+            if row:
+                row.attempts_json = json.dumps(attempts)
+                row.updated_at = now
+                session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please wait before retrying."
+            )
+        attempts.append(now)
+        if row:
+            row.attempts_json = json.dumps(attempts)
+            row.updated_at = now
+        else:
+            session.add(AuthRateLimitBucket(bucket_key=bucket_key, attempts_json=json.dumps(attempts), updated_at=now))
+        session.commit()
+        AUTH_RATE_LIMITS[client_ip] = attempts
+    except HTTPException:
+        raise
+    except Exception:
+        # Fallback to in-memory only if DB table not yet migrated in an isolated unit test
+        attempts = AUTH_RATE_LIMITS.setdefault(client_ip, [])
+        AUTH_RATE_LIMITS[client_ip] = [t for t in attempts if now - t < window_seconds]
+        if len(AUTH_RATE_LIMITS[client_ip]) >= limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please wait before retrying."
+            )
+        AUTH_RATE_LIMITS[client_ip].append(now)
+    finally:
+        if own_db:
+            session.close()
 
 
 PHONE_INTEL_RATE_LIMITS: Dict[str, List[float]] = {}
@@ -554,7 +592,8 @@ class FeedbackData(BaseModel):
     message: str
 
 class FeedbackStatusUpdateRequest(BaseModel):
-    status: str
+    status: Optional[str] = None
+    is_read: Optional[bool] = None
     admin_notes: Optional[str] = None
 
 class ForgotPasswordRequest(BaseModel):
@@ -1099,8 +1138,15 @@ async def upload_and_analyze_audio(
     transcript_text = stt_res.get("transcript", "")
     duration_sec = stt_res.get("duration", 0.0)
 
-    # 4. Caller Profiling
-    caller_profile = voice_engine.profile_caller_number(caller_id or "Unknown")
+    # 4. Caller Profiling (Google libphonenumber local metadata)
+    caller_clean = (caller_id or "").strip()
+    has_caller_number = bool(caller_clean and caller_clean.lower() not in ("unknown", "anonymous", "restricted"))
+    caller_profile = voice_engine.profile_caller_number(caller_clean or "Unknown")
+    phone_intel_payload = None
+    if has_caller_number:
+        spam_count = db.query(SpamReport).filter(SpamReport.phone_number == caller_clean).count()
+        intel_obj = phone_intel_service.analyze_sync(caller_clean, default_region="IN", community_spam_count=spam_count)
+        phone_intel_payload = intel_obj.model_dump() if hasattr(intel_obj, "model_dump") else intel_obj.dict()
 
     # 5. Vishing & Social Engineering Heuristics
     security_eval = voice_engine.analyze_voice_security(
@@ -1257,6 +1303,7 @@ async def upload_and_analyze_audio(
         "indicators": security_eval["indicators"],
         "recommendations": security_eval["recommendations"],
         "caller_profile": caller_profile,
+        "phone_intelligence": phone_intel_payload,
         "disclaimer": security_eval["disclaimer"]
     }
 
@@ -1275,7 +1322,13 @@ def analyze_voice_transcript(
         raise HTTPException(status_code=400, detail="Please enter a voice call transcript to analyze.")
 
     caller = payload.caller_id.strip() if payload.caller_id else "Unknown"
+    has_caller_number = bool(caller and caller.lower() not in ("unknown", "anonymous", "restricted"))
     caller_profile = voice_engine.profile_caller_number(caller)
+    phone_intel_payload = None
+    if has_caller_number:
+        spam_count = db.query(SpamReport).filter(SpamReport.phone_number == caller).count()
+        intel_obj = phone_intel_service.analyze_sync(caller, default_region="IN", community_spam_count=spam_count)
+        phone_intel_payload = intel_obj.model_dump() if hasattr(intel_obj, "model_dump") else intel_obj.dict()
 
     security_eval = voice_engine.analyze_voice_security(
         transcript=transcript_text,
@@ -1384,6 +1437,7 @@ def analyze_voice_transcript(
         "source_type": conv.source_type,
         "transcript": conv.transcript,
         "caller_profile": caller_profile,
+        "phone_intelligence": phone_intel_payload,
         "risk_score": security_eval["risk_score"],
         "risk_level": security_eval["risk_level"],
         "confidence_score": security_eval.get("confidence_score", 85),
@@ -1610,6 +1664,17 @@ def stream_voice_audio(
     if not conv or not conv.audio_storage_path or not check_record_ownership_or_admin(conv.user_id, current_user, db):
         raise HTTPException(status_code=404, detail="Audio recording not found for this conversation.")
 
+    media_type = f"audio/{conv.audio_format}" if conv.audio_format else "audio/wav"
+    if conv.audio_storage_path.startswith("supabase://"):
+        import storage_service
+        from fastapi.responses import Response
+        audio_bytes = storage_service.get_bytes(conv.audio_storage_path)
+        return Response(
+            content=audio_bytes,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="omni_recording_{conv.id}.{conv.audio_format or "wav"}"'},
+        )
+
     full_path = os.path.abspath(os.path.join(CURRENT_DIR, conv.audio_storage_path))
     upload_root = os.path.abspath(voice_engine.VOICE_UPLOAD_DIR)
 
@@ -1617,7 +1682,6 @@ def stream_voice_audio(
     if not full_path.startswith(upload_root) or not os.path.exists(full_path):
         raise HTTPException(status_code=403, detail="Unauthorized audio file access or file moved.")
 
-    media_type = f"audio/{conv.audio_format}" if conv.audio_format else "audio/wav"
     return FileResponse(
         path=full_path,
         media_type=media_type,
@@ -1645,8 +1709,8 @@ async def lookup_phone_intelligence(
     check_phone_intel_rate_limit(f"user_{current_user.id}")
 
     raw_phone = payload.phone_number.strip()
-    if not raw_phone or len(raw_phone) < 3:
-        raise HTTPException(status_code=400, detail="Phone number cannot be empty or invalid.")
+    if not raw_phone:
+        raise HTTPException(status_code=400, detail="Phone number cannot be empty.")
 
     norm_info = phone_intel_service.normalize_input(raw_phone, payload.default_region or "IN")
     clean_num = norm_info.get("normalized_e164")
@@ -1876,7 +1940,13 @@ def get_voice_module_status():
 def scan_voice_call_transcript(payload: VoiceScanRequest):
     """Legacy backward-compatible endpoint powered by the new voice_engine."""
     caller = payload.caller_id.strip() if payload.caller_id else "Unknown"
+    has_caller_number = bool(caller and caller.lower() not in ("unknown", "anonymous", "restricted"))
     caller_profile = voice_engine.profile_caller_number(caller)
+    phone_intel_payload = None
+    if has_caller_number:
+        spam_count = db.query(SpamReport).filter(SpamReport.phone_number == caller).count()
+        intel_obj = phone_intel_service.analyze_sync(caller, default_region="IN", community_spam_count=spam_count)
+        phone_intel_payload = intel_obj.model_dump() if hasattr(intel_obj, "model_dump") else intel_obj.dict()
     sec_eval = voice_engine.analyze_voice_security(payload.transcript, caller, caller_profile.get("carrier"))
 
     tactics = [f"{ind['category'].replace('_', ' ').title()}: {ind['evidence_text']}" for ind in sec_eval["indicators"]]
@@ -4026,6 +4096,7 @@ def handle_feedback(
     smtp_pass = os.getenv("SMTP_PASSWORD", "").strip()
 
     if not smtp_user or not smtp_pass:
+        sse_manager.notify_admin_sync("feedback", "created")
         return {
             "status": "success",
             "message": "Feedback submitted and saved successfully.",
@@ -4078,11 +4149,24 @@ def get_my_feedback(current_user: User = Depends(get_current_user)):
 @app.get("/api/admin/feedback")
 def admin_list_feedback(
     status: Optional[str] = None,
+    read: Optional[str] = None,
+    search: Optional[str] = None,
+    user_id: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 10,
     current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
 ):
-    from feedback_service import list_all_feedback
-    items = list_all_feedback(status_filter=status)
-    return {"feedback": items, "total": len(items)}
+    from feedback_service import list_feedback_paginated
+    return list_feedback_paginated(
+        status_filter=status,
+        read_filter=read,
+        search=search,
+        user_id=user_id,
+        page=page,
+        page_size=page_size,
+        db=db,
+    )
 
 
 @app.patch("/api/admin/feedback/{feedback_id}")
@@ -4090,15 +4174,114 @@ def admin_update_feedback(
     feedback_id: str,
     payload: FeedbackStatusUpdateRequest,
     current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
 ):
     from feedback_service import update_feedback_status
     try:
-        updated = update_feedback_status(feedback_id, payload.status, payload.admin_notes)
+        updated = update_feedback_status(
+            feedback_id,
+            status=payload.status,
+            is_read=payload.is_read,
+            admin_notes=payload.admin_notes,
+            db=db,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not updated:
         raise HTTPException(status_code=404, detail="Feedback record not found.")
+    record_governance_audit(
+        action="ADMIN_FEEDBACK_UPDATED",
+        actor=current_admin.name or current_admin.email,
+        target=f"Feedback {feedback_id}",
+        details=f"Updated feedback {feedback_id}: status={updated.get('status')}, is_read={updated.get('is_read')}.",
+        severity="INFO",
+    )
+    sse_manager.notify_admin_sync("feedback", "updated")
     return {"status": "success", "feedback": updated}
+
+
+@app.delete("/api/admin/feedback/{feedback_id}")
+def admin_delete_feedback(
+    feedback_id: str,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    from feedback_service import delete_feedback
+    if not delete_feedback(feedback_id, db=db):
+        raise HTTPException(status_code=404, detail="Feedback record not found.")
+    record_governance_audit(
+        action="ADMIN_FEEDBACK_DELETED",
+        actor=current_admin.name or current_admin.email,
+        target=f"Feedback {feedback_id}",
+        details=f"Deleted feedback {feedback_id} by {current_admin.email}.",
+        severity="WARNING",
+    )
+    sse_manager.notify_admin_sync("feedback", "deleted")
+    return {"status": "success", "deleted_id": feedback_id}
+
+def _hash_verification_code(code: str) -> str:
+    return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
+
+
+def _store_verification_code(db: Session, email: str, purpose: str, code: str, ttl_seconds: int = 900) -> float:
+    now = time.time()
+    expires_at = now + ttl_seconds
+    db.query(AuthVerificationCode).filter(
+        AuthVerificationCode.email == email,
+        AuthVerificationCode.purpose == purpose,
+    ).delete(synchronize_session=False)
+    db.add(AuthVerificationCode(
+        email=email,
+        purpose=purpose,
+        code_hash=_hash_verification_code(code),
+        expires_at=expires_at,
+        sent_at=now,
+        attempts=0,
+    ))
+    db.commit()
+    return expires_at
+
+
+def _verify_db_code(db: Session, email: str, purpose: str, provided_code: str, consume: bool) -> None:
+    record = db.query(AuthVerificationCode).filter(
+        AuthVerificationCode.email == email,
+        AuthVerificationCode.purpose == purpose,
+    ).order_by(AuthVerificationCode.id.desc()).first()
+
+    if not record:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification code. Please request a new code."
+        )
+
+    if time.time() > record.expires_at:
+        db.delete(record)
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="The verification code has expired (15 minute window). Please request a fresh code."
+        )
+
+    provided_hash = _hash_verification_code(provided_code)
+    if not secrets.compare_digest(record.code_hash, provided_hash):
+        record.attempts += 1
+        if record.attempts >= 5:
+            db.delete(record)
+            db.commit()
+            raise HTTPException(
+                status_code=400,
+                detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
+            )
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid verification code. Please check your code or request a new one."
+        )
+
+    if consume:
+        db.delete(record)
+        db.commit()
+
 
 # =========================================================
 # PASSWORD RESET RELAY & CONFIRMATION
@@ -4106,7 +4289,7 @@ def admin_update_feedback(
 @app.post("/auth/forgot-password")
 def forgot_password_relay(payload: ForgotPasswordRequest, request: Request, db: Session = Depends(get_db)):
     client_ip = request.client.host if request.client else "127.0.0.1"
-    check_auth_rate_limit(client_ip)
+    check_auth_rate_limit(client_ip, db=db)
 
     user_email = payload.email.strip().lower()
     print(f"[OMNI-AUTH] Password recovery initiated for: {user_email}", flush=True)
@@ -4123,16 +4306,16 @@ def forgot_password_relay(payload: ForgotPasswordRequest, request: Request, db: 
             "email": user_email
         }
 
-    # Generate 6-digit numeric verification code
+    # Generate 6-digit numeric verification code (stored hashed in DB)
     reset_code = f"{random.randint(100000, 999999)}"
-    expires_at = time.time() + 900  # 15 minutes validity
+    expires_at = _store_verification_code(db, user_email, "password_reset", reset_code, ttl_seconds=900)
 
     RESET_VERIFICATION_CODES[user_email] = {
         "code": reset_code,
         "expires_at": expires_at,
         "attempts": 0
     }
-    print(f"[OMNI-AUTH] Generated 6-digit code for {user_email}: {reset_code} (Valid for 15 mins)", flush=True)
+    print(f"[OMNI-AUTH] Generated 6-digit password reset code for {user_email} (Valid for 15 mins)", flush=True)
 
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     smtp_port = int(os.getenv("SMTP_PORT", 587))
@@ -4209,81 +4392,26 @@ class VerifyResetCodeRequest(BaseModel):
 
 
 @app.post("/auth/verify-reset-code")
-def verify_reset_code(payload: VerifyResetCodeRequest, request: Request):
+def verify_reset_code(payload: VerifyResetCodeRequest, request: Request, db: Session = Depends(get_db)):
     client_ip = request.client.host if request.client else "127.0.0.1"
-    check_auth_rate_limit(client_ip)
+    check_auth_rate_limit(client_ip, db=db)
 
     user_email = payload.email.strip().lower()
     provided_token = payload.token.strip()
-    record = RESET_VERIFICATION_CODES.get(user_email)
-
-    if not record:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or expired verification code. Please request a new code."
-        )
-
-    if time.time() > record.get("expires_at", 0):
-        RESET_VERIFICATION_CODES.pop(user_email, None)
-        raise HTTPException(
-            status_code=400,
-            detail="The verification code has expired (15 minute window). Please request a fresh code."
-        )
-
-    if record.get("code") != provided_token:
-        record["attempts"] = record.get("attempts", 0) + 1
-        if record["attempts"] >= 5:
-            RESET_VERIFICATION_CODES.pop(user_email, None)
-            raise HTTPException(
-                status_code=400,
-                detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
-            )
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid verification code. Please check your code or request a new one."
-        )
+    _verify_db_code(db, user_email, "password_reset", provided_token, consume=False)
 
     return {"status": "success", "verified": True, "message": "Verification code confirmed."}
 
 @app.post("/auth/reset-password-confirm")
 def reset_password_confirm(payload: ResetPasswordConfirm, request: Request, db: Session = Depends(get_db)):
     client_ip = request.client.host if request.client else "127.0.0.1"
-    check_auth_rate_limit(client_ip)
+    check_auth_rate_limit(client_ip, db=db)
 
     user_email = payload.email.strip().lower()
     provided_token = payload.token.strip()
     print(f"[OMNI-AUTH] Confirming password reset for {user_email}", flush=True)
 
-    record = RESET_VERIFICATION_CODES.get(user_email)
-    if not record:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or expired verification code. Please request a new code."
-        )
-
-    # Track incorrect attempts
-    record["attempts"] = record.get("attempts", 0) + 1
-    if record["attempts"] > 5:
-        RESET_VERIFICATION_CODES.pop(user_email, None)
-        raise HTTPException(
-            status_code=400,
-            detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
-        )
-
-    if time.time() > record.get("expires_at", 0):
-        RESET_VERIFICATION_CODES.pop(user_email, None)
-        print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {user_email}", flush=True)
-        raise HTTPException(
-            status_code=400,
-            detail="The verification code has expired (15 minute window). Please request a fresh code."
-        )
-
-    if record.get("code") != provided_token:
-        print(f"[OMNI-AUTH] 400 Bad Request: Invalid verification code for {user_email}", flush=True)
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid verification code. Please check your code or request a new one."
-        )
+    _verify_db_code(db, user_email, "password_reset", provided_token, consume=False)
 
     user = db.query(User).filter(User.email == user_email).first()
     if not user:
@@ -4300,8 +4428,13 @@ def reset_password_confirm(payload: ResetPasswordConfirm, request: Request, db: 
     db.commit()
     db.refresh(user)
 
-    # Invalidate used verification code and revoke all prior active sessions for this user
+    # Consume used verification code and revoke all prior active sessions for this user
+    db.query(AuthVerificationCode).filter(
+        AuthVerificationCode.email == user_email,
+        AuthVerificationCode.purpose == "password_reset",
+    ).delete(synchronize_session=False)
     RESET_VERIFICATION_CODES.pop(user_email, None)
+    user.last_seen_at = None
     now_ts = time.time()
     cutoff_jti = f"user_cutoff:{user.id}"
     existing_cutoff = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
@@ -4332,11 +4465,17 @@ def reset_password_confirm(payload: ResetPasswordConfirm, request: Request, db: 
 # =========================================================
 # EMAIL VERIFICATION RELAY & ACTIVATION
 # =========================================================
-def send_email_verification_code(user_email: str, user_name: str = "Operator") -> dict:
-    """Generates a 6-digit numeric verification code and transmits it via SMTP."""
+def send_email_verification_code(user_email: str, user_name: str = "Operator", db: Optional[Session] = None) -> dict:
+    """Generates a 6-digit numeric verification code, persists its SHA-256 hash, and transmits it via SMTP."""
     user_email = user_email.strip().lower()
     code = f"{random.randint(100000, 999999)}"
-    expires_at = time.time() + 900  # 15 minutes validity
+    own_db = db is None
+    session = SessionLocal() if own_db else db
+    try:
+        expires_at = _store_verification_code(session, user_email, "email_verify", code, ttl_seconds=900)
+    finally:
+        if own_db:
+            session.close()
 
     EMAIL_VERIFICATION_CODES[user_email] = {
         "code": code,
@@ -4413,43 +4552,15 @@ def send_email_verification_code(user_email: str, user_name: str = "Operator") -
 @app.post("/auth/verify-email")
 def verify_email(data: EmailVerificationConfirm, request: Request, db: Session = Depends(get_db)):
     client_ip = request.client.host if request.client else "127.0.0.1"
-    check_auth_rate_limit(client_ip)
+    check_auth_rate_limit(client_ip, db=db)
 
     email = data.email.lower().strip()
     provided_code = data.code.strip()
 
     print(f"[OMNI-AUTH] Verifying email for {email}", flush=True)
 
-    record = EMAIL_VERIFICATION_CODES.get(email)
-    if not record:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or expired verification code. Please request a new code."
-        )
-
-    # Track attempts
-    record["attempts"] = record.get("attempts", 0) + 1
-    if record["attempts"] > 5:
-        EMAIL_VERIFICATION_CODES.pop(email, None)
-        raise HTTPException(
-            status_code=400,
-            detail="Too many failed verification attempts. This code has been invalidated. Please request a fresh code."
-        )
-
-    if time.time() > record.get("expires_at", 0):
-        EMAIL_VERIFICATION_CODES.pop(email, None)
-        print(f"[OMNI-AUTH] 400 Bad Request: Verification code expired for {email}", flush=True)
-        raise HTTPException(
-            status_code=400,
-            detail="The verification code has expired (15 minute window). Please request a fresh code."
-        )
-
-    if record.get("code") != provided_code:
-        print(f"[OMNI-AUTH] 400 Bad Request: Invalid email verification code for {email}", flush=True)
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid verification code. Please check the code sent to your email or request a new one."
-        )
+    _verify_db_code(db, email, "email_verify", provided_code, consume=True)
+    EMAIL_VERIFICATION_CODES.pop(email, None)
 
     user = db.query(User).filter(User.email == email).first()
     if not user:
@@ -4459,9 +4570,6 @@ def verify_email(data: EmailVerificationConfirm, request: Request, db: Session =
     user.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(user)
-
-    # Invalidate code
-    EMAIL_VERIFICATION_CODES.pop(email, None)
 
     canonical_role, is_admin, perms = get_user_role_metadata(user)
     token = create_access_token({
@@ -4517,15 +4625,18 @@ def resend_verification(data: EmailVerificationResend, request: Request, db: Ses
             "message": "Your email address is already verified. You can sign in directly."
         }
 
-    existing_rec = EMAIL_VERIFICATION_CODES.get(email)
-    if existing_rec and (time.time() - existing_rec.get("sent_at", 0)) < 60:
-        wait_secs = int(60 - (time.time() - existing_rec.get("sent_at", 0)))
+    existing_rec = db.query(AuthVerificationCode).filter(
+        AuthVerificationCode.email == email,
+        AuthVerificationCode.purpose == "email_verify",
+    ).order_by(AuthVerificationCode.id.desc()).first()
+    if existing_rec and (time.time() - existing_rec.sent_at) < 60:
+        wait_secs = int(60 - (time.time() - existing_rec.sent_at))
         raise HTTPException(
             status_code=429,
             detail=f"Please wait {max(1, wait_secs)}s before requesting another verification code."
         )
 
-    dispatch_res = send_email_verification_code(email, user.name)
+    dispatch_res = send_email_verification_code(email, user.name, db=db)
     dev_code = dispatch_res.get("dev_code")
 
     return {
@@ -4620,6 +4731,7 @@ def signup(data: UserSignup, request: Request, db: Session = Depends(get_db)):
         db.add(user_setting)
         db.commit()
         db.refresh(new_user)
+        sse_manager.notify_admin_sync("users", "user_registered")
     except IntegrityError:
         db.rollback()
         raise HTTPException(
@@ -4724,19 +4836,19 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
             detail="Incorrect email or password. Please try again."
         )
 
-    if (user.account_status or "").lower() == "suspended":
+    if (user.account_status or "").lower() in ("suspended", "blocked", "deactivated"):
         log_audit_event(
             db,
             action="LOGIN_BLOCKED_SUSPENDED",
             actor_email=email,
             actor_user_id=user.id,
             severity="SECURITY",
-            details=f"Suspended user '{email}' attempted to log in.",
+            details=f"Blocked/suspended user '{email}' attempted to log in.",
             ip_address=request.client.host if request.client else "127.0.0.1"
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Your operator account has been suspended by an administrator."
+            detail="Your operator account has been blocked/suspended by an administrator."
         )
     if (user.account_status or "").lower() == "deactivated":
         raise HTTPException(
@@ -4777,7 +4889,9 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
             },
         }
 
-    user.last_login_at = datetime.utcnow()
+    now_login = datetime.utcnow()
+    user.last_login_at = now_login
+    user.last_seen_at = now_login
     db.commit()
 
     canonical_role, is_admin, perms = get_user_role_metadata(user)
@@ -4817,6 +4931,7 @@ def login(data: UserLogin, request: Request, db: Session = Depends(get_db)):
     if saved_theme in ["cyberpunk", "slate"]:
         saved_theme = "dark"
 
+    sse_manager.notify_admin_sync("activity", "user_login")
     return {
         "status": "success",
         "message": "Login successful.",
@@ -4888,6 +5003,23 @@ def refresh_user_token(
     }
 
 
+@app.post("/api/auth/heartbeat")
+def auth_presence_heartbeat(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Updates lightweight online presence timestamp for the authenticated user."""
+    from datetime import timedelta
+    now_utc = datetime.utcnow()
+    cutoff = now_utc - timedelta(seconds=ONLINE_PRESENCE_TIMEOUT_SECONDS)
+    was_offline = not current_user.last_seen_at or current_user.last_seen_at < cutoff
+    current_user.last_seen_at = now_utc
+    db.commit()
+    if was_offline:
+        sse_manager.notify_admin_sync("activity", "user_online")
+    return {"status": "ok", "last_seen_at": current_user.last_seen_at.isoformat() + "Z"}
+
+
 @app.post("/auth/logout")
 def logout_operator(
     request: Request,
@@ -4908,6 +5040,9 @@ def logout_operator(
             ))
             db.commit()
     if current_user:
+        current_user.last_seen_at = None
+        db.commit()
+        sse_manager.notify_admin_sync("activity", "user_logout")
         log_audit_event(
             db,
             action="USER_LOGOUT",
@@ -4969,7 +5104,9 @@ def demo_login(request: Request, db: Session = Depends(get_db)):
         db.add(user_setting)
         db.commit()
 
-    user.last_login_at = datetime.utcnow()
+    now_login = datetime.utcnow()
+    user.last_login_at = now_login
+    user.last_seen_at = now_login
     db.commit()
 
     canonical_role, is_admin, perms = get_user_role_metadata(user)
@@ -5160,7 +5297,9 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
             print(f"[OAuth] LOCAL_USER_CREATION_FAILED error_type={type(create_err).__name__}")
             raise HTTPException(status_code=500, detail="Unable to create local user account.")
 
-    user.last_login_at = datetime.utcnow()
+    now_login = datetime.utcnow()
+    user.last_login_at = now_login
+    user.last_seen_at = now_login
     db.commit()
 
     try:
@@ -5558,13 +5697,17 @@ def _authenticate_single_admin(username_or_email: str, password: str, db: Sessio
 
     clear_reauth_failure(rate_key)
 
-    admin_token = create_access_token({
-        "sub": str(admin_user.id),
-        "email": admin_user.email,
-        "role": "admin",
-        "is_admin": True,
-        "admin_session": True
-    })
+    from datetime import timedelta
+    admin_token = create_access_token(
+        {
+            "sub": str(admin_user.id),
+            "email": admin_user.email,
+            "role": "admin",
+            "is_admin": True,
+            "admin_session": True,
+        },
+        expires_delta=timedelta(minutes=15),
+    )
 
     record_governance_audit(
         action="ADMIN_AUTH_SUCCESS",
@@ -5597,10 +5740,139 @@ def _authenticate_single_admin(username_or_email: str, password: str, db: Sessio
 @app.post("/api/admin/login")
 def admin_login(
     payload: AdminLoginRequest,
+    response: Response,
     db: Session = Depends(get_db)
 ):
-    """Authenticates the single administrator account using username and password."""
-    return _authenticate_single_admin(payload.username, payload.password, db)
+    """Authenticates the single administrator account using username and password with a short-lived 15m session."""
+    result = _authenticate_single_admin(payload.username, payload.password, db)
+    response.set_cookie(
+        key="omni_admin_session",
+        value=result["access_token"],
+        httponly=True,
+        samesite="lax",
+        secure=is_production,
+        max_age=900,
+        path="/api/admin",
+    )
+    return result
+
+
+@app.post("/api/admin/logout")
+def admin_logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Explicitly revokes the short-lived administrator session without affecting normal user login."""
+    raw_token = extract_token_from_request(request)
+    if raw_token:
+        payload = decode_access_token(raw_token)
+        jti = payload.get("jti") if payload else None
+        if jti and not db.query(RevokedToken).filter(RevokedToken.jti == jti).first():
+            exp_ts = float(payload.get("exp") or (time.time() + 900))
+            db.add(RevokedToken(
+                jti=jti,
+                user_id=int(payload["sub"]) if payload.get("sub") else None,
+                revoked_at=time.time(),
+                expires_at=exp_ts,
+            ))
+            db.commit()
+    response.delete_cookie(key="omni_admin_session", path="/api/admin")
+    record_governance_audit(
+        action="ADMIN_LOGOUT",
+        actor="admin",
+        target="Admin Console",
+        details="Administrator session explicitly ended and revoked.",
+        severity="INFO",
+    )
+    return {"status": "success", "message": "Administrator session terminated."}
+
+
+ADMIN_SSE_TICKETS: Dict[str, Dict[str, Any]] = {}
+
+
+@app.post("/api/admin/events/stream-ticket")
+def create_admin_stream_ticket(current_admin: User = Depends(require_admin)):
+    """Issues a short-lived single-use SSE stream ticket for live Admin synchronization."""
+    now = time.time()
+    expired = [k for k, v in ADMIN_SSE_TICKETS.items() if v.get("expires_at", 0) < now]
+    for k in expired:
+        ADMIN_SSE_TICKETS.pop(k, None)
+
+    ticket = secrets.token_urlsafe(32)
+    ADMIN_SSE_TICKETS[ticket] = {
+        "admin_id": current_admin.id,
+        "expires_at": now + 60.0,
+    }
+    return {"ticket": ticket, "expires_in": 60}
+
+
+@app.get("/api/admin/events/stream")
+async def stream_admin_live_events(
+    request: Request,
+    ticket: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    Authenticated Server-Sent Events (SSE) stream pushing real-time database
+    change notifications (registrations, logins, logouts, feedback, user blocks, alerts)
+    to connected Admin consoles.
+    """
+    authorized = False
+    if ticket:
+        entry = ADMIN_SSE_TICKETS.pop(ticket, None)
+        if entry and entry.get("expires_at", 0) >= time.time():
+            authorized = True
+    if not authorized:
+        raw_tok = extract_token_from_request(request)
+        if raw_tok:
+            payload = decode_access_token(raw_tok)
+            if payload and payload.get("admin_session"):
+                jti = payload.get("jti")
+                revoked = bool(jti and db.query(RevokedToken).filter(RevokedToken.jti == jti).first())
+                if not revoked:
+                    authorized = True
+    if not authorized:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Administrator authentication required for live event stream.",
+        )
+
+    queue = sse_manager.subscribe_admin()
+
+    async def admin_event_generator() -> AsyncGenerator[str, None]:
+        try:
+            hello = {
+                "status": "connected",
+                "serverTime": datetime.now(timezone.utc).isoformat(),
+            }
+            yield f"event: connected\ndata: {json.dumps(hello)}\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    evt = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    evt_type = evt.get("event", "admin_sync")
+                    evt_data = evt.get("data", {})
+                    yield f"event: {evt_type}\ndata: {json.dumps(evt_data)}\n\n"
+                except asyncio.TimeoutError:
+                    hb = {"serverTime": datetime.now(timezone.utc).isoformat()}
+                    yield f"event: heartbeat\ndata: {json.dumps(hb)}\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            sse_manager.unsubscribe_admin(queue)
+
+    return StreamingResponse(
+        admin_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/admin/refresh")
@@ -5730,15 +6002,72 @@ def change_master_password(
 # ---------------------------------------------------------
 @app.get("/api/admin/users")
 def get_admin_users(
+    search: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    sort_by: str = "created_desc",
+    page: int = 1,
+    page_size: int = 100,
     current_admin: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Fetches registered operators directly from database with verified roles & statuses."""
-    db_users = db.query(User).all()
+    """Fetches registered operators directly from database with verified roles, online status & pagination."""
+    from datetime import timedelta
+    now_utc = datetime.utcnow()
+    online_cutoff = now_utc - timedelta(seconds=ONLINE_PRESENCE_TIMEOUT_SECONDS)
+    recent_cutoff = now_utc - timedelta(days=7)
+
+    query = db.query(User)
+    if status_filter == "active":
+        query = query.filter(User.account_status == "active")
+    elif status_filter == "blocked":
+        query = query.filter(User.account_status.in_(["suspended", "blocked", "deactivated"]))
+    elif status_filter == "unverified":
+        query = query.filter(User.is_verified == 0)
+    elif status_filter == "recent":
+        query = query.filter(User.created_at >= recent_cutoff)
+    elif status_filter == "online":
+        query = query.filter(User.account_status == "active", User.last_seen_at >= online_cutoff)
+    elif status_filter == "offline":
+        query = query.filter(
+            (User.account_status != "active") |
+            (User.last_seen_at.is_(None)) |
+            (User.last_seen_at < online_cutoff)
+        )
+
+    if search and search.strip():
+        q = search.strip()
+        if q.isdigit():
+            query = query.filter((User.id == int(q)) | User.name.ilike(f"%{q}%") | User.email.ilike(f"%{q}%"))
+        else:
+            query = query.filter(User.name.ilike(f"%{q}%") | User.email.ilike(f"%{q}%") | User.organization.ilike(f"%{q}%"))
+
+    if sort_by == "created_asc":
+        query = query.order_by(User.created_at.asc())
+    elif sort_by == "login_desc":
+        query = query.order_by(User.last_login_at.desc())
+    elif sort_by == "login_asc":
+        query = query.order_by(User.last_login_at.asc())
+    elif sort_by == "last_seen_desc":
+        query = query.order_by(User.last_seen_at.desc())
+    elif sort_by == "name_asc":
+        query = query.order_by(User.name.asc())
+    elif sort_by == "name_desc":
+        query = query.order_by(User.name.desc())
+    elif sort_by == "status_asc":
+        query = query.order_by(User.account_status.asc(), User.created_at.desc())
+    else:
+        query = query.order_by(User.created_at.desc())
+
+    total = query.count()
+    safe_size = max(1, min(200, page_size))
+    safe_page = max(1, page)
+    db_users = query.offset((safe_page - 1) * safe_size).limit(safe_size).all()
+
     users_data = []
     for u in db_users:
         canonical_role, is_admin, perms = get_user_role_metadata(u)
         status_val = (u.account_status or "active").capitalize()
+        is_online = bool(u.last_seen_at and u.last_seen_at >= online_cutoff and (u.account_status or "").lower() == "active")
         users_data.append({
             "id": u.id,
             "name": u.name,
@@ -5751,12 +6080,21 @@ def get_admin_users(
             "permissions": perms,
             "provider": (u.auth_provider or "Local").capitalize(),
             "status": status_val,
-            "created_at": u.created_at.strftime("%Y-%m-%d") if u.created_at else "2026-09-01",
-            "last_login_at": u.last_login_at.strftime("%Y-%m-%d %H:%M") if u.last_login_at else "Never"
+            "is_verified": bool(u.is_verified),
+            "is_online": is_online,
+            "last_seen_at": u.last_seen_at.isoformat() + "Z" if u.last_seen_at else None,
+            "created_at": u.created_at.strftime("%Y-%m-%d") if u.created_at else "N/A",
+            "created_at_iso": u.created_at.isoformat() + "Z" if u.created_at else None,
+            "last_login_at": u.last_login_at.strftime("%Y-%m-%d %H:%M") if u.last_login_at else "Never",
+            "last_login_iso": u.last_login_at.isoformat() + "Z" if u.last_login_at else None,
         })
+    total_pages = max(1, (total + safe_size - 1) // safe_size)
     return {
         "users": users_data,
-        "total": len(users_data),
+        "total": total,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
         "super_admins": [a["name"] for a in SUPER_ADMINS_REGISTRY],
         "roles_available": list(ROLE_PERMISSIONS.keys()),
         "role_permissions": ROLE_PERMISSIONS,
@@ -5769,14 +6107,31 @@ def get_admin_user_detail(
     current_admin: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Fetches detailed profile and telemetry overview for a specific operator."""
+    """Fetches detailed profile, login history, activity, security events, and feedback for a user."""
+    from datetime import timedelta
+    from models import UserFeedback
     target_user = db.query(User).filter(User.id == user_id).first()
     if not target_user:
         raise HTTPException(status_code=404, detail="Operator not found.")
 
+    online_cutoff = datetime.utcnow() - timedelta(seconds=ONLINE_PRESENCE_TIMEOUT_SECONDS)
+    is_online = bool(
+        target_user.last_seen_at
+        and target_user.last_seen_at >= online_cutoff
+        and (target_user.account_status or "").lower() == "active"
+    )
     canonical_role, is_admin, perms = get_user_role_metadata(target_user)
     scans_count = db.query(SecurityScan).filter(SecurityScan.user_id == target_user.id).count()
-    recent_scans = db.query(SecurityScan).filter(SecurityScan.user_id == target_user.id).order_by(SecurityScan.created_at.desc()).limit(5).all()
+    recent_scans = db.query(SecurityScan).filter(SecurityScan.user_id == target_user.id).order_by(SecurityScan.created_at.desc()).limit(8).all()
+    login_logs = db.query(AuditLog).filter(
+        (AuditLog.actor_user_id == target_user.id) | (AuditLog.actor_email == target_user.email)
+    ).order_by(AuditLog.created_at.desc()).limit(10).all()
+    sec_events = db.query(EndpointEvent).filter(
+        EndpointEvent.user_id == target_user.id
+    ).order_by(EndpointEvent.created_at.desc()).limit(8).all()
+    user_fb = db.query(UserFeedback).filter(
+        (UserFeedback.user_id == target_user.id) | (UserFeedback.user_email == target_user.email)
+    ).order_by(UserFeedback.created_at.desc()).limit(10).all()
 
     return {
         "id": target_user.id,
@@ -5785,6 +6140,9 @@ def get_admin_user_detail(
         "role": canonical_role,
         "role_title": target_user.role_title,
         "account_status": (target_user.account_status or "active").capitalize(),
+        "is_verified": bool(target_user.is_verified),
+        "is_online": is_online,
+        "last_seen_at": target_user.last_seen_at.isoformat() + "Z" if target_user.last_seen_at else None,
         "is_admin": is_admin,
         "permissions": perms,
         "phone": target_user.phone or "N/A",
@@ -5804,7 +6162,40 @@ def get_admin_user_detail(
                 "created_at": s.created_at.isoformat()
             }
             for s in recent_scans
-        ]
+        ],
+        "login_history": [
+            {
+                "id": l.id,
+                "action": l.action,
+                "severity": l.severity,
+                "details": l.details,
+                "ip_address": l.ip_address,
+                "created_at": l.created_at.isoformat() + "Z" if l.created_at else None,
+            }
+            for l in login_logs
+        ],
+        "security_events": [
+            {
+                "id": e.id,
+                "event_type": e.event_type,
+                "severity": e.risk_level,
+                "risk_score": e.risk_score,
+                "file_path": e.source_path,
+                "timestamp": e.created_at.isoformat() + "Z" if e.created_at else None,
+            }
+            for e in sec_events
+        ],
+        "feedback": [
+            {
+                "id": f.feedback_uid,
+                "subject": f.subject,
+                "category": f.category,
+                "status": f.status,
+                "is_read": bool(f.is_read),
+                "created_at": f.created_at.isoformat() + "Z" if f.created_at else None,
+            }
+            for f in user_fb
+        ],
     }
 
 @app.get("/api/admin/metrics")
@@ -5812,21 +6203,69 @@ def get_admin_metrics(
     current_admin: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Returns database-verified metrics and telemetry summaries."""
+    """Returns database-verified metrics, online counts, feedback counts, and recent activity."""
+    from datetime import timedelta
+    from models import UserFeedback
+    now_utc = datetime.utcnow()
+    online_cutoff = now_utc - timedelta(seconds=ONLINE_PRESENCE_TIMEOUT_SECONDS)
+    today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    reg_cutoff = now_utc - timedelta(days=7)
+
     total_users = db.query(User).count()
     active_users = db.query(User).filter(User.account_status == "active").count()
-    suspended_users = db.query(User).filter(User.account_status == "suspended").count()
+    online_users = db.query(User).filter(User.account_status == "active", User.last_seen_at >= online_cutoff).count()
+    offline_users = max(0, total_users - online_users)
+    suspended_users = db.query(User).filter(User.account_status.in_(["suspended", "blocked", "deactivated"])).count()
+    new_users_today = db.query(User).filter(User.created_at >= today_start).count()
+    new_registrations_7d = db.query(User).filter(User.created_at >= reg_cutoff).count()
+    failed_login_actions = ["LOGIN_FAILED", "LOGIN_BLOCKED_SUSPENDED", "ADMIN_AUTH_FAILED"]
+    suspicious_accounts = db.query(AuditLog).filter(AuditLog.action.in_(failed_login_actions)).count()
+
+    total_feedback = db.query(UserFeedback).count()
+    unread_feedback = db.query(UserFeedback).filter(UserFeedback.is_read == 0).count()
+
     total_scans = db.query(SecurityScan).count()
     url_scans = db.query(SecurityScan).filter(SecurityScan.scan_type == "url").count()
     file_scans = db.query(SecurityScan).filter(SecurityScan.scan_type == "file").count()
     voice_scans = db.query(SecurityScan).filter(SecurityScan.scan_type == "voice").count()
     endpoint_scans = db.query(SecurityScan).filter(SecurityScan.scan_type == "endpoint").count()
     total_audit_logs = db.query(AuditLog).count()
+    security_alerts = db.query(EndpointEvent).filter(EndpointEvent.risk_level.in_(["HIGH", "CRITICAL"])).count()
+
+    recent_logins = db.query(AuditLog).filter(
+        AuditLog.action.in_(["USER_LOGIN", "USER_GOOGLE_LOGIN"])
+    ).order_by(AuditLog.created_at.desc()).limit(6).all()
+    recent_failed_logins = db.query(AuditLog).filter(
+        AuditLog.action.in_(failed_login_actions)
+    ).order_by(AuditLog.created_at.desc()).limit(6).all()
+    recent_regs = db.query(User).order_by(User.created_at.desc()).limit(6).all()
+    recent_admin_actions = db.query(AuditLog).filter(
+        AuditLog.action.in_([
+            "ADMIN_AUTH_SUCCESS", "ADMIN_AUTH_FAILED", "ADMIN_LOGOUT",
+            "ACCOUNT_STATUS_CHANGE", "ADMIN_REVOKE_USER_SESSIONS",
+            "ADMIN_FEEDBACK_UPDATED", "ADMIN_FEEDBACK_DELETED",
+            "MASTER_PASSWORD_ROTATION", "SECURITY_POLICY_UPDATED",
+        ])
+    ).order_by(AuditLog.created_at.desc()).limit(6).all()
+    recent_alerts = db.query(EndpointEvent).filter(
+        EndpointEvent.risk_level.in_(["HIGH", "CRITICAL", "MEDIUM"])
+    ).order_by(EndpointEvent.created_at.desc()).limit(6).all()
 
     return {
         "total_users": total_users,
         "active_users": active_users,
+        "online_users": online_users,
+        "offline_users": offline_users,
         "suspended_users": suspended_users,
+        "blocked_users": suspended_users,
+        "new_users_today": new_users_today,
+        "new_registrations_7d": new_registrations_7d,
+        "online_timeout_seconds": ONLINE_PRESENCE_TIMEOUT_SECONDS,
+        "suspicious_accounts": suspicious_accounts,
+        "recent_failed_login_count": suspicious_accounts,
+        "total_feedback": total_feedback,
+        "unread_feedback": unread_feedback,
+        "security_alerts": security_alerts,
         "total_scans": total_scans,
         "scans_by_type": {
             "url": url_scans,
@@ -5835,7 +6274,181 @@ def get_admin_metrics(
             "endpoint": endpoint_scans
         },
         "total_audit_logs": total_audit_logs,
-        "lockdown_active": SYSTEM_LOCKDOWN_ACTIVE
+        "lockdown_active": SYSTEM_LOCKDOWN_ACTIVE,
+        "recent_logins": [
+            {
+                "id": l.id,
+                "action": l.action,
+                "actor_email": l.actor_email,
+                "severity": l.severity,
+                "details": l.details,
+                "ip_address": l.ip_address,
+                "created_at": l.created_at.isoformat() + "Z" if l.created_at else None,
+            }
+            for l in recent_logins
+        ],
+        "recent_failed_logins": [
+            {
+                "id": l.id,
+                "action": l.action,
+                "actor_email": l.actor_email,
+                "severity": l.severity,
+                "details": l.details,
+                "ip_address": l.ip_address,
+                "created_at": l.created_at.isoformat() + "Z" if l.created_at else None,
+            }
+            for l in recent_failed_logins
+        ],
+        "recent_registrations": [
+            {
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "status": (u.account_status or "active").capitalize(),
+                "is_verified": bool(u.is_verified),
+                "created_at": u.created_at.isoformat() + "Z" if u.created_at else None,
+            }
+            for u in recent_regs
+        ],
+        "recent_admin_actions": [
+            {
+                "id": a.id,
+                "action": a.action,
+                "actor_email": a.actor_email,
+                "target": a.target_id,
+                "details": a.details,
+                "created_at": a.created_at.isoformat() + "Z" if a.created_at else None,
+            }
+            for a in recent_admin_actions
+        ],
+        "recent_security_alerts": [
+            {
+                "id": e.id,
+                "event_type": e.event_type,
+                "severity": e.risk_level,
+                "risk_score": e.risk_score,
+                "file_path": e.source_path,
+                "timestamp": e.created_at.isoformat() + "Z" if e.created_at else None,
+            }
+            for e in recent_alerts
+        ],
+    }
+
+
+@app.get("/api/admin/activity")
+def get_admin_activity_monitoring(
+    limit: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 10,
+    action_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    offline_page: int = 1,
+    offline_page_size: int = 10,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Returns real-time online/offline user presence and paginated authentication event history."""
+    from datetime import timedelta
+    now_utc = datetime.utcnow()
+    online_cutoff = now_utc - timedelta(seconds=ONLINE_PRESENCE_TIMEOUT_SECONDS)
+
+    all_users = db.query(User).order_by(User.last_seen_at.desc()).all()
+    online_list = []
+    offline_list = []
+    for u in all_users:
+        is_online = bool(u.last_seen_at and u.last_seen_at >= online_cutoff and (u.account_status or "").lower() == "active")
+        user_summary = {
+            "id": u.id,
+            "name": u.name,
+            "email": u.email,
+            "account_status": (u.account_status or "active").capitalize(),
+            "last_login_at": u.last_login_at.isoformat() + "Z" if u.last_login_at else None,
+            "last_seen_at": u.last_seen_at.isoformat() + "Z" if u.last_seen_at else None,
+        }
+        if is_online:
+            online_list.append(user_summary)
+        else:
+            offline_list.append(user_summary)
+
+    safe_off_size = max(1, min(100, offline_page_size))
+    off_total = len(offline_list)
+    off_total_pages = max(1, (off_total + safe_off_size - 1) // safe_off_size)
+    safe_off_page = max(1, min(offline_page, off_total_pages))
+    off_start = (safe_off_page - 1) * safe_off_size
+    offline_paged = offline_list[off_start:off_start + safe_off_size]
+
+    auth_actions = [
+        "USER_LOGIN", "USER_GOOGLE_LOGIN", "LOGIN_FAILED", "USER_LOGOUT",
+        "LOGIN_BLOCKED_SUSPENDED", "ADMIN_AUTH_SUCCESS", "ADMIN_AUTH_FAILED",
+        "ADMIN_LOGOUT", "ACCOUNT_STATUS_CHANGE", "ADMIN_REVOKE_USER_SESSIONS",
+    ]
+    ev_query = db.query(AuditLog).filter(AuditLog.action.in_(auth_actions))
+    if action_filter and action_filter != "ALL":
+        ev_query = ev_query.filter(AuditLog.action == action_filter)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        ev_query = ev_query.filter(
+            (AuditLog.actor_email.ilike(q)) |
+            (AuditLog.action.ilike(q)) |
+            (AuditLog.details.ilike(q))
+        )
+
+    total = ev_query.count()
+    effective_size = max(1, min(100, limit if limit is not None else page_size))
+    total_pages = max(1, (total + effective_size - 1) // effective_size)
+    safe_page = max(1, min(page, total_pages))
+    events = (
+        ev_query.order_by(AuditLog.created_at.desc())
+        .offset((safe_page - 1) * effective_size)
+        .limit(effective_size)
+        .all()
+    )
+    return {
+        "online_users": online_list,
+        "offline_users": offline_paged,
+        "offline_page": safe_off_page,
+        "offline_page_size": safe_off_size,
+        "offline_total": off_total,
+        "offline_total_pages": off_total_pages,
+        "online_count": len(online_list),
+        "offline_count": off_total,
+        "online_timeout_seconds": ONLINE_PRESENCE_TIMEOUT_SECONDS,
+        "total": total,
+        "page": safe_page,
+        "page_size": effective_size,
+        "total_pages": total_pages,
+        "auth_events": [
+            {
+                "id": ev.id,
+                "action": ev.action,
+                "actor_email": ev.actor_email,
+                "severity": ev.severity,
+                "details": ev.details,
+                "ip_address": ev.ip_address,
+                "created_at": ev.created_at.isoformat() + "Z" if ev.created_at else None,
+            }
+            for ev in events
+        ],
+    }
+
+
+@app.get("/api/admin/modules")
+def get_admin_modules_inventory(
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Returns real DB inventory and operational status of existing OMNI Guard modules."""
+    from models import EmailScan, MalwareScan, SecurityIncident, UserFeedback, VoiceConversation
+    return {
+        "modules": [
+            {"id": "web", "name": "Web Protection", "records": db.query(SecurityScan).filter(SecurityScan.scan_type == "url").count(), "status": "Operational"},
+            {"id": "file", "name": "File & Malware Protection", "records": db.query(MalwareScan).count() + db.query(SecurityScan).filter(SecurityScan.scan_type == "file").count(), "status": "Operational"},
+            {"id": "voice", "name": "Voice Protection", "records": db.query(VoiceConversation).count(), "status": "Operational"},
+            {"id": "email", "name": "Email Intelligence", "records": db.query(EmailScan).count() + db.query(EmailHeaderAnalysis).count(), "status": "Operational"},
+            {"id": "endpoint", "name": "Endpoint Monitor", "records": db.query(EndpointAgent).count(), "events": db.query(EndpointEvent).count(), "status": "Operational"},
+            {"id": "threats", "name": "Threat Center", "records": db.query(SecurityIncident).count(), "status": "Operational"},
+            {"id": "feedback", "name": "User Feedback", "records": db.query(UserFeedback).count(), "status": "Operational"},
+        ]
     }
 
 @app.post("/api/admin/user/create")
@@ -6025,7 +6638,7 @@ def update_user_status(
         )
 
     target_status = payload.status.lower()
-    if target_status in ("suspended", "deactivated"):
+    if target_status in ("suspended", "deactivated", "blocked"):
         if current_admin.id == user.id:
             raise HTTPException(status_code=400, detail="You cannot suspend your own administrator account.")
         if user.role == "admin":
@@ -6035,6 +6648,16 @@ def update_user_status(
 
     user.account_status = target_status
     user.updated_at = datetime.utcnow()
+    if target_status in ("suspended", "deactivated", "blocked"):
+        user.last_seen_at = None
+        now_ts = time.time()
+        cutoff_jti = f"user_cutoff:{user.id}"
+        existing_cutoff = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
+        if existing_cutoff:
+            existing_cutoff.revoked_at = now_ts
+            existing_cutoff.expires_at = now_ts + 86400 * 7
+        else:
+            db.add(RevokedToken(jti=cutoff_jti, user_id=user.id, revoked_at=now_ts, expires_at=now_ts + 86400 * 7))
     db.commit()
 
     record_governance_audit(
@@ -6042,14 +6665,53 @@ def update_user_status(
         actor=current_admin.name or current_admin.email,
         target=f"Operator #{user.id} ({user.email})",
         details=f"Operator account governance status altered to '{payload.status}' by {current_admin.email}.",
-        severity="WARNING" if target_status == "suspended" else "INFO"
+        severity="WARNING" if target_status in ("suspended", "blocked", "deactivated") else "INFO"
     )
+    sse_manager.notify_admin_sync("users", "account_status_changed")
     return {
         "status": "success",
         "message": f"Operator status updated to {payload.status}.",
         "user_id": payload.user_id,
         "new_status": payload.status
     }
+
+
+class AdminUserIdRequest(BaseModel):
+    user_id: int
+
+
+@app.post("/api/admin/user/revoke-sessions")
+def admin_revoke_user_sessions(
+    payload: AdminUserIdRequest,
+    current_admin: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    """Revokes all active JWT sessions for a target user account."""
+    user = db.query(User).filter(User.id == payload.user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Operator account not found.")
+    if user.email and user.email.lower() in AUTHORIZED_SUPER_ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Use admin logout/password rotation for the primary admin account.")
+
+    user.last_seen_at = None
+    now_ts = time.time()
+    cutoff_jti = f"user_cutoff:{user.id}"
+    existing_cutoff = db.query(RevokedToken).filter(RevokedToken.jti == cutoff_jti).first()
+    if existing_cutoff:
+        existing_cutoff.revoked_at = now_ts
+        existing_cutoff.expires_at = now_ts + 86400 * 7
+    else:
+        db.add(RevokedToken(jti=cutoff_jti, user_id=user.id, revoked_at=now_ts, expires_at=now_ts + 86400 * 7))
+    db.commit()
+
+    record_governance_audit(
+        action="ADMIN_REVOKE_USER_SESSIONS",
+        actor=current_admin.name or current_admin.email,
+        target=f"Operator #{user.id} ({user.email})",
+        details=f"All active sessions revoked for '{user.email}' by {current_admin.email}.",
+        severity="WARNING"
+    )
+    return {"status": "success", "message": f"All active sessions revoked for {user.email}.", "user_id": user.id}
 
 # ---------------------------------------------------------
 # SOFTWARE, DAEMONS, SENTINEL & HOST PROCESS CONTROLS
@@ -6309,18 +6971,33 @@ def update_ai_configuration(
 
 @app.get("/api/admin/governance-audit")
 def get_governance_audit(
-    limit: int = 100,
+    limit: Optional[int] = None,
     offset: int = 0,
+    page: int = 1,
+    page_size: int = 10,
     action: Optional[str] = None,
+    search: Optional[str] = None,
     current_admin: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    """Returns database-persisted immutable log trail of administrative and IAM actions."""
+    """Returns database-persisted immutable log trail of administrative and IAM actions with pagination."""
     query = db.query(AuditLog)
     if action:
         query = query.filter(AuditLog.action == action)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        query = query.filter(
+            (AuditLog.action.ilike(q)) |
+            (AuditLog.actor_email.ilike(q)) |
+            (AuditLog.target_id.ilike(q)) |
+            (AuditLog.details.ilike(q))
+        )
     total = query.count()
-    db_logs = query.order_by(AuditLog.created_at.desc()).offset(offset).limit(limit).all()
+    safe_size = max(1, min(100, limit if limit is not None else page_size))
+    total_pages = max(1, (total + safe_size - 1) // safe_size)
+    safe_page = max(1, min(page, total_pages))
+    effective_offset = offset if (offset > 0 and page == 1) else (safe_page - 1) * safe_size
+    db_logs = query.order_by(AuditLog.created_at.desc()).offset(effective_offset).limit(safe_size).all()
 
     formatted_logs = [
         {
@@ -6329,12 +7006,18 @@ def get_governance_audit(
             "actor": l.actor_email,
             "target": f"{l.target_type or 'Entity'}: {l.target_id or 'System'}",
             "details": l.details or "",
-            "timestamp": l.created_at.strftime("%d %b %Y, %I:%M:%S %p"),
+            "timestamp": l.created_at.isoformat() + "Z" if l.created_at else None,
             "severity": l.severity
         }
         for l in db_logs
     ]
-    return {"logs": formatted_logs or GOVERNANCE_AUDIT_LOGS, "total": total or len(GOVERNANCE_AUDIT_LOGS)}
+    return {
+        "logs": formatted_logs,
+        "total": total,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
+    }
 
 @app.get("/api/admin/roles")
 def get_roles_permissions(current_admin: User = Depends(require_admin)):
@@ -6430,14 +7113,17 @@ def get_admin_endpoint_events(
         )
     total = query.count()
     limit = min(max(limit, 1), 100)
-    offset = (max(page, 1) - 1) * limit
+    total_pages = max(1, (total + limit - 1) // limit)
+    safe_page = max(1, min(page, total_pages))
+    offset = (safe_page - 1) * limit
     events = query.order_by(EndpointEvent.created_at.desc()).offset(offset).limit(limit).all()
 
     return {
         "status": "success",
         "total": total,
-        "page": page,
+        "page": safe_page,
         "limit": limit,
+        "total_pages": total_pages,
         "events": [
             {
                 "id": e.id,

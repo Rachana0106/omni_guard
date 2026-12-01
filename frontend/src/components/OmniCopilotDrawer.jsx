@@ -1,5 +1,5 @@
 import { useRef, useEffect } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   Sparkles,
   Send,
@@ -113,6 +113,10 @@ function FormattedMessage({ text }) {
 
 export default function OmniCopilotDrawer() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const isLoggedIn =
+    localStorage.getItem("omniLoggedIn") === "true" &&
+    Boolean(localStorage.getItem("omniToken"));
   const {
     messages,
     input,
@@ -223,6 +227,11 @@ export default function OmniCopilotDrawer() {
   };
 
   const chips = getContextualPrompts();
+
+  // Only show the floating AI Copilot widget when logged in and on /dashboard
+  if (!isLoggedIn || location.pathname !== "/dashboard") {
+    return null;
+  }
 
   // If closed: show the sleek launcher pill
   if (!isOpen) {

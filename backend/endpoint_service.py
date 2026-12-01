@@ -65,6 +65,49 @@ class SSEEventManager:
 
     def __init__(self):
         self._subscribers: Dict[int, List[asyncio.Queue]] = {}
+        self._admin_subscribers: List[asyncio.Queue] = []
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def subscribe_admin(self) -> asyncio.Queue:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        self._admin_subscribers.append(queue)
+        return queue
+
+    def unsubscribe_admin(self, queue: asyncio.Queue) -> None:
+        self._admin_subscribers = [q for q in self._admin_subscribers if q is not queue]
+
+    def notify_admin_sync(self, domain: str, action: str = "updated") -> None:
+        """Thread-safe notification to all connected Admin SSE subscribers."""
+        if not self._admin_subscribers:
+            return
+        payload = {
+            "event": "admin_sync",
+            "data": {
+                "domain": domain,
+                "action": action,
+                "serverTime": datetime.now(timezone.utc).isoformat(),
+            },
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        for queue in list(self._admin_subscribers):
+            try:
+                if self._loop and self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self._safe_put, queue, payload)
+                else:
+                    self._safe_put(queue, payload)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _safe_put(queue: asyncio.Queue, payload: Dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
 
     def subscribe(self, user_id: int) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
