@@ -803,6 +803,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OMNI-GUARD Windows Endpoint Monitoring Agent")
     parser.add_argument("--enroll", action="store_true", help="Enroll this Windows host with the OMNI-GUARD backend")
     parser.add_argument("--token", type=str, help="Authenticated operator JWT token for enrollment")
+    parser.add_argument("--bootstrap", type=str, help="Path to enroll_bootstrap.json containing backend_url and enroll_token")
     parser.add_argument("--backend", type=str, default=os.getenv("OMNI_BACKEND_URL", "http://127.0.0.1:8000"), help="OMNI-GUARD backend base URL")
     parser.add_argument("--folder", action="append", help="Explicit folder(s) to monitor")
     parser.add_argument("--once", type=str, help="Analyze a single file and print result")
@@ -810,6 +811,7 @@ def main() -> None:
     parser.add_argument("--pause", action="store_true", help="Pause monitoring in local config")
     parser.add_argument("--resume", action="store_true", help="Resume monitoring in local config")
     parser.add_argument("--stop", action="store_true", help="Stop running local endpoint agent process")
+    parser.add_argument("--uninstall-revoke", action="store_true", help="Revoke this device on backend during uninstall")
     parser.add_argument("--logs", type=int, nargs="?", const=50, help="Print last N lines of agent log")
     parser.add_argument("--login", type=str, help="Optional operator label when launched from dashboard")
     args = parser.parse_args()
@@ -828,11 +830,39 @@ def main() -> None:
             print("[OMNI-AGENT] No log file yet.")
         return
 
+    if args.uninstall_revoke:
+        stop_running_agent()
+        cfg = load_config()
+        b_url = (cfg.get("backend_url") or "").rstrip("/")
+        ag_tok = cfg.get("agent_token")
+        if b_url and ag_tok:
+            try:
+                requests.post(f"{b_url}/api/agent/self-revoke", headers={"X-Agent-Key": ag_tok}, timeout=8)
+            except Exception:
+                pass
+        cfg["agent_token"] = None
+        save_config(cfg)
+        print("[OMNI-AGENT] Device revoked and local agent stopped.")
+        return
+
     if args.enroll:
-        if not args.token:
-            print("[OMNI-AGENT] --token <JWT> is required with --enroll.")
+        enroll_token = args.token
+        enroll_backend = args.backend
+        bootstrap_path = args.bootstrap
+        if bootstrap_path and os.path.isfile(bootstrap_path):
+            with open(bootstrap_path, "r", encoding="utf-8") as bfh:
+                bdata = json.load(bfh)
+            enroll_token = bdata.get("enroll_token") or enroll_token
+            enroll_backend = bdata.get("backend_url") or enroll_backend
+        if not enroll_token:
+            print("[OMNI-AGENT] --token <JWT> or --bootstrap <file> is required with --enroll.")
             sys.exit(1)
-        cfg = enroll_agent(args.backend, args.token, args.folder)
+        cfg = enroll_agent(enroll_backend, enroll_token, args.folder)
+        if bootstrap_path and os.path.isfile(bootstrap_path):
+            try:
+                os.remove(bootstrap_path)
+            except OSError:
+                pass
         print(f"[OMNI-AGENT] Enrolled successfully as {cfg['agent_id']}. Config saved to {CONFIG_PATH}.")
         return
 

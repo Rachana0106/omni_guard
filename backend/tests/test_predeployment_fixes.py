@@ -668,3 +668,81 @@ def test_admin_console_missing_credentials_returns_503(monkeypatch):
             ))
         db.commit()
         db.close()
+
+
+def test_windows_agent_installer_download_bootstrap_and_self_revoke():
+    import io
+    import json
+    import zipfile
+    from models import EndpointAgent
+
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    u, tok = _make_user(db)
+    enrolled_agent_id = None
+    try:
+        with TestClient(main.app) as client:
+            # 1. Unauthenticated request must be rejected
+            unauth = client.get("/api/agent/download-installer")
+            assert unauth.status_code == 401
+
+            # 2. Authenticated download returns clean ZIP with bootstrap token
+            resp = client.get(
+                "/api/agent/download-installer",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert resp.status_code == 200
+            assert "application/zip" in resp.headers.get("content-type", "")
+
+            with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+                names = set(zf.namelist())
+                assert "omni-agent/agent.py" in names
+                assert "omni-agent/install_windows.bat" in names
+                assert "omni-agent/uninstall_windows.bat" in names
+                assert "omni-agent/enroll_bootstrap.json" in names
+                assert not any(n.endswith("agent_config.json") for n in names)
+
+                bootstrap = json.loads(zf.read("omni-agent/enroll_bootstrap.json").decode("utf-8"))
+                assert bootstrap.get("backend_url")
+                assert bootstrap.get("enroll_token")
+
+            # 3. Enroll device using the bootstrap token
+            enroll_resp = client.post(
+                "/api/agent/enroll",
+                headers={"Authorization": f"Bearer {bootstrap['enroll_token']}"},
+                json={
+                    "hostname": "TEST-WIN-LAPTOP",
+                    "os_info": "Windows 11",
+                    "agent_version": "1.0.0",
+                },
+            )
+            assert enroll_resp.status_code == 200
+            enroll_data = enroll_resp.json()
+            enrolled_agent_id = enroll_data.get("agent_id")
+            agent_token = enroll_data.get("agent_token")
+            assert enrolled_agent_id
+            assert agent_token
+
+            db.expire_all()
+            agent_row = db.query(EndpointAgent).filter(EndpointAgent.agent_id == enrolled_agent_id).first()
+            assert agent_row is not None
+            assert agent_row.user_id == u.id
+            assert agent_row.status == "active"
+
+            # 4. Self-revoke via X-Agent-Key
+            revoke_resp = client.post(
+                "/api/agent/self-revoke",
+                headers={"X-Agent-Key": agent_token},
+            )
+            assert revoke_resp.status_code == 200
+
+            db.expire_all()
+            agent_row = db.query(EndpointAgent).filter(EndpointAgent.agent_id == enrolled_agent_id).first()
+            assert agent_row is not None
+            assert agent_row.status == "revoked"
+    finally:
+        if enrolled_agent_id:
+            db.query(EndpointAgent).filter(EndpointAgent.agent_id == enrolled_agent_id).delete()
+        db.query(User).filter(User.id == u.id).delete()
+        db.commit()
+        db.close()

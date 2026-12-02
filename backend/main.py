@@ -4030,6 +4030,81 @@ def _stop_local_agent_process() -> int:
     return stopped
 
 
+@app.get("/api/agent/download-installer")
+def download_windows_agent_installer(
+    current_user: User = Depends(get_current_user),
+):
+    """Builds and streams a pre-configured Windows Endpoint Agent installer ZIP for the authenticated user."""
+    import io
+    import zipfile
+    from datetime import timedelta
+
+    if not os.path.isdir(AGENT_DIR):
+        raise HTTPException(status_code=500, detail="Windows agent source directory not found on server.")
+
+    enroll_token = create_access_token(
+        {
+            "sub": str(current_user.id),
+            "email": current_user.email,
+            "role": current_user.role,
+            "is_admin": False,
+        },
+        expires_delta=timedelta(minutes=15),
+    )
+
+    excluded_parts = {"__pycache__", ".venv", "logs", "vault"}
+    excluded_files = {"agent_config.json", "settings.json", "audit_history.json", "known_files.json"}
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(AGENT_DIR):
+            dirs[:] = [d for d in dirs if d not in excluded_parts]
+            for fname in files:
+                if fname in excluded_files or fname.endswith((".pyc", ".log", ".pid", ".quarantined")):
+                    continue
+                full_path = os.path.join(root, fname)
+                rel_path = os.path.relpath(full_path, AGENT_DIR).replace("\\", "/")
+                zf.write(full_path, arcname=f"omni-agent/{rel_path}")
+
+        bootstrap_payload = json.dumps(
+            {
+                "backend_url": BACKEND_URL,
+                "enroll_token": enroll_token,
+            },
+            indent=2,
+        )
+        zf.writestr("omni-agent/enroll_bootstrap.json", bootstrap_payload)
+
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="omni-guard-windows-agent.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/agent/self-revoke")
+def self_revoke_agent_endpoint(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Allows an enrolled Windows agent to revoke its own token during local uninstall."""
+    auth_header = request.headers.get("Authorization") or request.headers.get("X-Agent-Key") or request.headers.get("X-Agent-Token") or ""
+    token = auth_header.replace("Bearer ", "").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Agent authentication token is required.")
+    agent = EndpointSecurityService.verify_agent(db, token)
+    if not agent:
+        raise HTTPException(status_code=401, detail="Invalid or revoked agent authentication credentials.")
+    agent.status = "revoked"
+    agent.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "revoked", "agent_id": agent.agent_id}
+
+
 @app.post("/api/agent/enroll-local")
 def enroll_local_windows_agent(
     payload: AgentEnrollRequest,

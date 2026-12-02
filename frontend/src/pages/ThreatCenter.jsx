@@ -319,9 +319,31 @@ function ThreatCenter() {
       const data = await res.json();
       if (res.ok) {
         if (data.status === "cloud_enrollment_required") {
-          setActionMessage(
-            `${data.message} Run on Windows: ${data.enroll_command || ""}`
-          );
+          try {
+            const dlRes = await omniFetch("/api/agent/download-installer");
+            if (dlRes.ok) {
+              const blob = await dlRes.blob();
+              const dlUrl = window.URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = dlUrl;
+              a.download = "omni-guard-windows-agent.zip";
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              window.URL.revokeObjectURL(dlUrl);
+              setActionMessage(
+                "Downloaded omni-guard-windows-agent.zip (authorized for your account). Extract it and double-click install_windows.bat — your device will appear Online within ~15s."
+              );
+            } else {
+              setActionMessage(
+                `${data.message} Run on Windows: ${data.enroll_command || ""}`
+              );
+            }
+          } catch {
+            setActionMessage(
+              `${data.message} Run on Windows: ${data.enroll_command || ""}`
+            );
+          }
         } else {
           setActionMessage(
             isReenroll
